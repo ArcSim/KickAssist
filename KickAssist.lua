@@ -36,9 +36,10 @@ local DEFAULT_MACRO =
 	"/tm [@focus] ~{marker}"
 
 -- Set focus + mark; no #showtooltip so it keeps the targeting icon.
+--      Updated default to mark only living hostile mobs
 local SET_FOCUS_MACRO =
-	"/focus target\n" ..
-	"/tm [@focus] ~{marker}"
+	"/focus [@mouseover,harm,nodead] target\n" ..
+	"/tm [@focus,harm,nodead] ~{marker}"
 
 -- Auto tab kick (default): tab to the nearest enemy, interrupt, return to your target.
 local AUTOTAB_MACRO =
@@ -97,10 +98,11 @@ local TEMPLATES = {
 }
 
 -- The three macro slots the editor can edit (Focus+Kick, Set Focus, Auto Tab Kick).
+--      updated macro names for consistent location in macro frame
 local SLOT_CFG = {
-	kick    = { label = "Focus + Kick",  nameKey = "macroName",    tmplKey = "macroTemplate",    defName = "FocusKick",   defBody = DEFAULT_MACRO },
-	focus   = { label = "Set Focus",     nameKey = "setFocusName", tmplKey = "setFocusTemplate", defName = "SetFocus",    defBody = SET_FOCUS_MACRO },
-	autotab = { label = "Auto Tab Kick", nameKey = "autoTabName",  tmplKey = "autoTabTemplate",  defName = "AutoTabKick", defBody = AUTOTAB_MACRO },
+	kick    = { label = "Focus + Kick",  nameKey = "macroName",    tmplKey = "macroTemplate",    defName = "KAFocusKick",   defBody = DEFAULT_MACRO },
+	focus   = { label = "Set Focus",     nameKey = "setFocusName", tmplKey = "setFocusTemplate", defName = "KASetFocus",    defBody = SET_FOCUS_MACRO },
+	autotab = { label = "Auto Tab Kick", nameKey = "autoTabName",  tmplKey = "autoTabTemplate",  defName = "KAAutoKick", defBody = AUTOTAB_MACRO },
 }
 local SLOT_ORDER = { "kick", "focus", "autotab" }
 
@@ -120,11 +122,11 @@ local DEFAULTS = {
 	point                = { "CENTER", "CENTER", 0, 140 },
 
 	macroEnabled         = false,        -- opt-in: do not touch macros until the user enables it
-	macroName            = "FocusKick",  -- set-focus-and-kick macro
+	macroName            = "KAFocusKick",  -- set-focus-and-kick macro
 	macroTemplate        = DEFAULT_MACRO,
-	setFocusName         = "SetFocus",   -- set-focus-and-mark macro
+	setFocusName         = "KASetFocus",   -- set-focus-and-mark macro
 	setFocusTemplate     = SET_FOCUS_MACRO,
-	autoTabName          = "AutoTabKick",-- auto tab-interrupt macro
+	autoTabName          = "KAAutoKick",-- auto tab-interrupt macro
 	autoTabTemplate      = AUTOTAB_MACRO,
 	macroPoint           = { "CENTER", "CENTER", 0, 0 },
 
@@ -272,7 +274,7 @@ local INTERRUPTS = {
 	PRIEST      = {                   [258] = 15487 },   -- Shadow = Silence; Disc/Holy none
 	ROGUE       = { default = 1766   },                  -- Kick
 	SHAMAN      = { default = 57994  },                  -- Wind Shear
-	WARLOCK     = { default = 19647  },                  -- Spell Lock (Felhunter pet)
+	WARLOCK     = { default = 19647,  [266] = 119898 },  -- Spell Lock (Felhunter pet); Demo = Command Demon
 	WARRIOR     = { default = 6552   },                  -- Pummel
 }
 
@@ -341,7 +343,7 @@ end
 -- else in the macro is left exactly as the player wrote it.
 local function ManageMarkerInBody(body)
 	body = tostring(body or ""):gsub("[\r\n]+$", "")
-	if body == "" then return "/tm [@focus] ~{marker}" end
+	if body == "" then return "/tm [@focus,exists,nodead] ~{marker}" end
 	local lines, handled = {}, false
 	for line in (body .. "\n"):gmatch("(.-)\n") do
 		if not handled then
@@ -356,7 +358,7 @@ local function ManageMarkerInBody(body)
 		lines[#lines + 1] = line
 	end
 	if not handled then
-		lines[#lines + 1] = "/tm [@focus] ~{marker}"
+		lines[#lines + 1] = "/tm [@focus,exists,nodead] ~{marker}"
 	end
 	return table.concat(lines, "\n")
 end
@@ -382,7 +384,7 @@ local function UpdateManagedMacro()
 			print(PREFIX .. "no free character macro slots for '" .. name .. "'.")
 			return
 		end
-		CreateMacro(name, QUESTION_ICON, body, true) -- per-character
+		CreateMacro(name, QUESTION_ICON, body, false) -- per-character
 	end
 end
 
@@ -401,7 +403,7 @@ local function UpdateSetFocusMacro(create)
 			print(PREFIX .. "no free character macro slots for '" .. name .. "'.")
 			return
 		end
-		CreateMacro(name, FOCUS_ICON, body, true)
+		CreateMacro(name, FOCUS_ICON, body, false)
 	end
 end
 
@@ -420,7 +422,7 @@ local function UpdateAutoTabMacro(create)
 			print(PREFIX .. "no free character macro slots for '" .. name .. "'.")
 			return
 		end
-		CreateMacro(name, QUESTION_ICON, body, true)
+		CreateMacro(name, QUESTION_ICON, body, false)
 	end
 end
 
@@ -679,7 +681,7 @@ local function CreateUI()
 	MakeDragBox(0, "Set Focus", "Sets your current target as your focus and marks it.", "focus", function()
 		PickupSlot("setFocusName", DEFAULTS.setFocusName, UpdateSetFocusMacro)
 	end)
-	MakeDragBox(78, "Tab Kick", "Interrupts the nearest casting enemy, then returns to your target.", "autotab", function()
+	MakeDragBox(78, "Auto Kick", "Interrupts the nearest casting enemy, then returns to your target.", "autotab", function()
 		PickupSlot("autoTabName", DEFAULTS.autoTabName, UpdateAutoTabMacro)
 	end)
 	RefreshDragIcons()
@@ -1431,6 +1433,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
 		end
 	elseif event == "PLAYER_ENTERING_WORLD" then
 		RememberMyName()  -- cache our name out in the world (it is secret inside M+)
+		SyncMacros()    -- added macro update on character login to handle class changes
 	end
 end)
 

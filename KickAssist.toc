@@ -3,8 +3,8 @@
 ## IconTexture: Interface\AddOns\KickAssist\Icon.tga
 ## Notes: Pick, track, and announce your interrupt (kick) raid marker for Mythic+ and ready checks.
 ## Author: ArcSim
-## Version: 1.0.3
-## SavedVariablesPerCharacter: KickAssistDB
+## Version: 1.0.4
+## SavedVariables: KickAssistDB
 ## X-Curse-Project-ID: 1582317
 ## X-Wago-ID: QN53zPKB
 

@@ -111,6 +111,12 @@ local DEFAULTS = {
 	-- Which instances the ready-check popup/announce fires in (default: Mythic dungeons only).
 	contexts             = { mplus = true, mythic = true, heroic = false, normal = false, raid = false },
 	smartOpen            = false,        -- on a ready check, wait and open only if someone else calls your marker
+	classicLook          = false,        -- use the old Blizzard-styled marker window instead of the Arc look
+	customKick           = "",           -- blank = use the class/spec default; a spell NAME or ID overrides it
+	optW                 = 460,          -- remembered options-window size. Listed here so that
+	optH                 = 540,          -- enabling account-wide SEEDS it (the seed walks DEFAULTS)
+	                                     -- instead of snapping the window back to its default size.
+	toggleStyle          = "checkbox",   -- the Arc theme toggle is the WoW-style square checkbox
 	interruptAlert       = false,        -- sound/TTS when your FOCUS starts casting and your interrupt is ready
 	interruptAlertTTS    = false,        -- alert via spoken text (TTS) instead of a sound
 	interruptAlertText   = "Kick",       -- the TTS phrase
@@ -140,7 +146,14 @@ local PREFIX = "|cff33ff99Kick Assist|r: "
 local QUESTION_ICON = "INV_Misc_QuestionMark"
 local FOCUS_ICON = 132212  -- set-focus macro icon (fileID)
 
-local DB           -- resolved at ADDON_LOADED
+local DB           -- active settings store (per-character or account-wide), resolved at ADDON_LOADED
+local CDB          -- per-character store (KickAssistDB)
+local ADB          -- account store (KickAssistAccountDB): the account-wide flag + shared settings
+local RefreshKAOptions  -- assigned in the options-window block; re-reads DB into the open panel
+local OpenKAOptions     -- assigned in the options-window block; opens the branded settings window
+local arcPopup          -- the branded (Arc look) marker-picker popup
+local CreateArcPopup    -- assigned in the options block; builds the branded popup
+local RefreshArcPopup   -- assigned in the options block; re-reads DB into the branded popup
 local frame        -- main popup, created lazily
 local macroFrame   -- macro editor, created lazily
 local settingsCategory  -- Blizzard settings category (set in CreateSettingsPanel)
@@ -153,6 +166,75 @@ local smartOpenExpire = 0  -- GetTime() until which Smart Open watches party cha
 local function RememberMyName()
 	local n = UnitName("player")
 	if n and not issecretvalue(n) then myName = n end
+end
+
+--------------------------------------------------------------------------------
+-- Account-wide vs per-character storage
+--
+-- Default is per-character: each toon has its own settings and its own macros.
+-- Turning on "account-wide" points everything at a shared account store and makes the
+-- kick macros account (general) macros, so one setup covers every character and the macro
+-- auto-updates to each class on login. Switching modes never deletes data: the per-character
+-- store is kept intact and just goes inactive while account-wide is on.
+--------------------------------------------------------------------------------
+
+local function FillDefaults(store)
+	for k, v in pairs(DEFAULTS) do
+		if store[k] == nil then
+			store[k] = (type(v) == "table") and CopyTable(v) or v
+		end
+	end
+end
+
+-- Point DB at the active store and make sure it has every default key.
+local function ResolveActiveDB()
+	DB = (ADB and ADB.accountWide) and ADB or CDB
+	FillDefaults(DB)
+end
+
+local function AccountWideMacros()
+	return (ADB and ADB.accountWide) and true or false
+end
+
+-- Find a macro by name in a specific bucket (account macros 1..numAccount, character macros
+-- at MAX_ACCOUNT_MACROS+1..). GetMacroIndexByName searches account-first and can't target a
+-- bucket, which misfires when the same name exists in both; this looks in exactly the bucket
+-- the current mode uses, so enabling/disabling account mode stays clean and reversible.
+-- Macro-layout constants live in Blizzard_UIParent on live but are nil early and on the 12.1
+-- PTR (they moved to the load-on-demand macro UI), so fall back to the fixed game values.
+local ACCT_MACRO_CAP = MAX_ACCOUNT_MACROS or 120
+local CHAR_MACRO_CAP = MAX_CHARACTER_MACROS or 30
+
+local function FindMacroInBucket(name, perChar)
+	local numAccount, numChar = GetNumMacros()
+	if perChar then
+		for i = 1, (numChar or 0) do
+			local gi = ACCT_MACRO_CAP + i
+			if GetMacroInfo(gi) == name then return gi end
+		end
+	else
+		for i = 1, (numAccount or 0) do
+			if GetMacroInfo(i) == name then return i end
+		end
+	end
+	return nil
+end
+
+local function FindManagedMacroIndex(name)
+	return FindMacroInBucket(name, not AccountWideMacros())
+end
+
+-- Create the managed macro in the bucket for the current mode, guarding that bucket's slots.
+local function CreateManagedMacro(name, icon, body)
+	local perChar = not AccountWideMacros()
+	local numAccount, numChar = GetNumMacros()
+	local used = perChar and numChar or numAccount
+	local cap  = perChar and CHAR_MACRO_CAP or ACCT_MACRO_CAP
+	if used and used >= cap then
+		print(PREFIX .. "no free " .. (perChar and "character" or "account") .. " macro slots for '" .. name .. "'.")
+		return
+	end
+	CreateMacro(name, icon, body, perChar)
 end
 
 -- Marker index -> spoken token names, so Smart Open also catches manual callouts.
@@ -272,12 +354,37 @@ local INTERRUPTS = {
 	PRIEST      = {                   [258] = 15487 },   -- Shadow = Silence; Disc/Holy none
 	ROGUE       = { default = 1766   },                  -- Kick
 	SHAMAN      = { default = 57994  },                  -- Wind Shear
-	WARLOCK     = { default = 19647  },                  -- Spell Lock (Felhunter pet)
+	-- Spell Lock is the Felhunter's. Demonology runs a Felguard instead, whose stop
+	-- is Axe Toss (a stun, which is why the wiki's interrupt list omits it -- no
+	-- school lockout -- but it is what Demo uses to stop a cast). Cast via Command
+	-- Demon in the spellbook; "/cast Axe Toss" is the macro form the class guides use.
+	WARLOCK     = { default = 19647, [266] = 89766 },    -- Spell Lock; Demonology = Axe Toss
 	WARRIOR     = { default = 6552   },                  -- Pummel
 }
 
+-- A kick spell the user typed in beats the table above -- for a pet ability, a
+-- spec the defaults get wrong, or anything new Blizzard adds mid-patch. Accepts a
+-- spell NAME or a numeric spell ID; blank (the default) means "use my class".
+-- ALWAYS per-character (CDB), never the account store, even in account-wide mode:
+-- a kick spell belongs to one class, so sharing it would put a warlock's Axe Toss
+-- on every alt -- exactly the "flip it back for other toons" chore this replaces.
+local function CustomKick()
+	local raw = CDB and CDB.customKick
+	if type(raw) ~= "string" then return nil end
+	raw = raw:match("^%s*(.-)%s*$") or ""
+	if raw == "" then return nil end
+	return raw
+end
+
 -- The current character's interrupt spell ID (nil if this spec has none).
 local function GetMyInterruptID()
+	local custom = CustomKick()
+	if custom then
+		local id = tonumber(custom)
+		if id then return id end
+		-- a typed name: resolve it so the ready-check cooldown has an ID to read
+		return (C_Spell.GetSpellIDForSpellIdentifier and C_Spell.GetSpellIDForSpellIdentifier(custom)) or nil
+	end
 	local _, classToken = UnitClass("player")
 	local data = classToken and INTERRUPTS[classToken]
 	if not data then return nil end
@@ -287,6 +394,13 @@ local function GetMyInterruptID()
 end
 
 local function GetMyInterruptName()
+	local custom = CustomKick()
+	if custom then
+		local id = tonumber(custom)
+		-- an ID resolves to its real name; a typed name goes into the macro as typed
+		if id then return C_Spell.GetSpellName(id) or custom end
+		return custom
+	end
 	local id = GetMyInterruptID()
 	return id and C_Spell.GetSpellName(id) or nil
 end
@@ -373,16 +487,11 @@ local function UpdateManagedMacro()
 	body = body:gsub("{interrupt}", interrupt):gsub("{marker}", tostring(DB.marker)):gsub("{kick}", tostring(DB.marker))
 	if body == "" then return end
 
-	local idx = GetMacroIndexByName(name)
-	if idx and idx > 0 then
+	local idx = FindManagedMacroIndex(name)
+	if idx then
 		EditMacro(idx, name, QUESTION_ICON, body)
 	else
-		local _, numChar = GetNumMacros()
-		if numChar and numChar >= MAX_CHARACTER_MACROS then
-			print(PREFIX .. "no free character macro slots for '" .. name .. "'.")
-			return
-		end
-		CreateMacro(name, QUESTION_ICON, body, true) -- per-character
+		CreateManagedMacro(name, QUESTION_ICON, body)
 	end
 end
 
@@ -392,16 +501,11 @@ local function UpdateSetFocusMacro(create)
 	local name = DB.setFocusName ~= "" and DB.setFocusName or DEFAULTS.setFocusName
 	local interrupt = GetMyInterruptName() or ""
 	local body = tostring(DB.setFocusTemplate or SET_FOCUS_MACRO):gsub("{interrupt}", interrupt):gsub("{marker}", tostring(DB.marker)):gsub("{kick}", tostring(DB.marker))
-	local idx = GetMacroIndexByName(name)
-	if idx and idx > 0 then
+	local idx = FindManagedMacroIndex(name)
+	if idx then
 		EditMacro(idx, name, FOCUS_ICON, body)
 	elseif create then
-		local _, numChar = GetNumMacros()
-		if numChar and numChar >= MAX_CHARACTER_MACROS then
-			print(PREFIX .. "no free character macro slots for '" .. name .. "'.")
-			return
-		end
-		CreateMacro(name, FOCUS_ICON, body, true)
+		CreateManagedMacro(name, FOCUS_ICON, body)
 	end
 end
 
@@ -411,16 +515,11 @@ local function UpdateAutoTabMacro(create)
 	local name = DB.autoTabName ~= "" and DB.autoTabName or DEFAULTS.autoTabName
 	local interrupt = GetMyInterruptName() or ""
 	local body = tostring(DB.autoTabTemplate or AUTOTAB_MACRO):gsub("{interrupt}", interrupt):gsub("{marker}", tostring(DB.marker)):gsub("{kick}", tostring(DB.marker))
-	local idx = GetMacroIndexByName(name)
-	if idx and idx > 0 then
+	local idx = FindManagedMacroIndex(name)
+	if idx then
 		EditMacro(idx, name, QUESTION_ICON, body)
 	elseif create then
-		local _, numChar = GetNumMacros()
-		if numChar and numChar >= MAX_CHARACTER_MACROS then
-			print(PREFIX .. "no free character macro slots for '" .. name .. "'.")
-			return
-		end
-		CreateMacro(name, QUESTION_ICON, body, true)
+		CreateManagedMacro(name, QUESTION_ICON, body)
 	end
 end
 
@@ -464,26 +563,39 @@ local function MakeCheck(parent, label, x, y, get, set)
 	return cb
 end
 
-local function RefreshDragIcons()
-	if not frame or not frame.dragIcons then return end
+-- Refresh a popup's drag-box icons. `target` defaults to the classic popup `frame`.
+local function RefreshDragIconsFor(target)
+	target = target or frame
+	if not target or not target.dragIcons then return end
 	local id = GetMyInterruptID()
 	local spellTex = (id and C_Spell.GetSpellTexture(id)) or 134400
-	if frame.dragIcons.kick then
-		frame.dragIcons.kick:SetTexture(spellTex)
-		frame.dragIcons.kick:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+	if target.dragIcons.kick then
+		target.dragIcons.kick:SetTexture(spellTex)
+		target.dragIcons.kick:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 	end
-	if frame.dragIcons.autotab then
-		frame.dragIcons.autotab:SetTexture(spellTex)
-		frame.dragIcons.autotab:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+	if target.dragIcons.autotab then
+		target.dragIcons.autotab:SetTexture(spellTex)
+		target.dragIcons.autotab:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 	end
-	if frame.dragIcons.focus then
+	if target.dragIcons.focus then
 		if type(FOCUS_ICON) == "number" then
-			frame.dragIcons.focus:SetTexture(FOCUS_ICON)
+			target.dragIcons.focus:SetTexture(FOCUS_ICON)
 		else
-			frame.dragIcons.focus:SetTexture("Interface\\Icons\\" .. FOCUS_ICON)
+			target.dragIcons.focus:SetTexture("Interface\\Icons\\" .. FOCUS_ICON)
 		end
-		frame.dragIcons.focus:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+		target.dragIcons.focus:SetTexCoord(0.08, 0.92, 0.08, 0.92)
 	end
+end
+local function RefreshDragIcons() RefreshDragIconsFor(frame) end
+
+-- Pick up a managed macro onto the cursor (creates/syncs it first). File-level so both
+-- the classic and the branded popups can drop macros onto the action bars.
+local function KAPickupSlot(nameKey, defName, updateFn)
+	if InCombatLockdown() then return end
+	local name = (DB[nameKey] and DB[nameKey] ~= "") and DB[nameKey] or defName
+	updateFn(true)
+	local idx = FindManagedMacroIndex(name)
+	if idx then PickupMacro(idx) end
 end
 
 local function CreateUI()
@@ -619,14 +731,12 @@ local function CreateUI()
 	macroBtn:SetText("Edit Macro...")
 	macroBtn:SetScript("OnClick", function() KickAssist_ShowMacroEditor() end)
 
-	-- Opens the Blizzard options page (instance filter for when to open/announce, minimap).
+	-- Opens the branded Kick Assist settings window.
 	local optionsBtn = CreateFrame("Button", nil, frame, "UIPanelButtonTemplate")
 	optionsBtn:SetSize(140, 24)
 	optionsBtn:SetPoint("TOP", 73, -358)
 	optionsBtn:SetText("Options...")
-	optionsBtn:SetScript("OnClick", function()
-		if settingsCategory then Settings.OpenToCategory(settingsCategory:GetID()) end
-	end)
+	optionsBtn:SetScript("OnClick", function() OpenKAOptions() end)
 
 	-- Drag-to-bars: two ready macros new users can drop straight onto their bars.
 	local dragHeader = frame:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
@@ -639,8 +749,8 @@ local function CreateUI()
 		if InCombatLockdown() then return end
 		local name = (DB[nameKey] and DB[nameKey] ~= "") and DB[nameKey] or defName
 		updateFn(true)
-		local idx = GetMacroIndexByName(name)
-		if idx and idx > 0 then PickupMacro(idx) end
+		local idx = FindManagedMacroIndex(name)
+		if idx then PickupMacro(idx) end
 	end
 
 	local function MakeDragBox(xOff, labelText, desc, key, pickup)
@@ -708,13 +818,9 @@ local function CreateUI()
 	return frame
 end
 
-local function ShowUI(fromEvent)
-	if InCombatLockdown() then
-		-- Only tell the user when THEY asked (a trigger like a mid-key ready check stays silent).
-		if not fromEvent then print(PREFIX .. "in combat, not opening (this is an out-of-combat tool).") end
-		return
-	end
-	CreateUI()
+-- Re-read the active DB into the main window's widgets (no-op if it isn't built yet).
+local function RefreshMainWindow()
+	if not frame then return end
 	UpdateSelection()
 	frame.readyCB:Refresh()
 	frame.smartCB:Refresh()
@@ -722,9 +828,26 @@ local function ShowUI(fromEvent)
 	frame.alertCB:Refresh()
 	frame.msgBox:SetText(DB.message or DEFAULTS.message)
 	RefreshDragIcons()
-	SyncMacros()
-	frame:Show()
-	frame:Raise()
+end
+
+local function ShowUI(fromEvent)
+	if InCombatLockdown() then
+		-- Only tell the user when THEY asked (a trigger like a mid-key ready check stays silent).
+		if not fromEvent then print(PREFIX .. "in combat, not opening (this is an out-of-combat tool).") end
+		return
+	end
+	if DB.classicLook then
+		CreateUI(); RefreshMainWindow(); SyncMacros(); frame:Show(); frame:Raise()
+	else
+		CreateArcPopup(); RefreshArcPopup(); SyncMacros(); arcPopup:Show(); arcPopup:Raise()
+	end
+end
+
+-- Refresh whatever UI is currently built (used after the account-wide toggle swaps the store).
+local function RefreshOpenUI()
+	RefreshMainWindow()
+	if RefreshArcPopup then RefreshArcPopup() end
+	if RefreshKAOptions then RefreshKAOptions() end
 end
 
 -- Global opener so ArcUI (or any addon) can open the window.
@@ -943,7 +1066,7 @@ function KickAssist_ShowMacroEditor()
 		end
 		local numAccount, numChar = GetNumMacros()
 		for i = 1, numAccount do AddRow(i) end
-		for i = 1, numChar do AddRow(MAX_ACCOUNT_MACROS + i) end
+		for i = 1, numChar do AddRow(ACCT_MACRO_CAP + i) end
 		pickChild:SetHeight(math.max(1, count * 18))
 		pickScroll:SetVerticalScroll(0)
 	end
@@ -1018,10 +1141,9 @@ end
 
 local minimapBtn
 
+-- Opens the branded settings window (the Blizzard AddOns canvas still exists as a launcher).
 local function OpenSettings()
-	if settingsCategory then
-		Settings.OpenToCategory(settingsCategory:GetID())
-	end
+	OpenKAOptions()
 end
 
 local function UpdateMinimapShown()
@@ -1201,6 +1323,1069 @@ function SyncInterruptAlert()
 	end
 end
 
+-- Flip account-wide mode. First time it's turned on, the account store is seeded from THIS
+-- character (your main), so your current setup carries over. No per-character data is lost.
+local function SetAccountWide(enabled)
+	enabled = enabled and true or false
+	if enabled and not ADB.seeded then
+		for k, v in pairs(DEFAULTS) do
+			-- customKick is per-character BY DESIGN (a kick spell belongs to one class),
+			-- so it is never copied into the shared store and never read from it.
+			if k ~= "customKick" then
+				local cur = CDB[k]
+				if cur ~= nil then
+					ADB[k] = (type(cur) == "table") and CopyTable(cur) or cur
+				end
+			end
+		end
+		ADB.seeded = true
+	end
+	ADB.accountWide = enabled
+	ResolveActiveDB()          -- point DB at the now-active store
+	SyncInterruptAlert()       -- the active store may differ in the alert setting
+	UpdateMinimapShown()       -- and in minimap show/hide
+	SyncMacros()               -- rewrite macros for the active store + current class
+	RefreshOpenUI()            -- update any open windows to the active store
+	if enabled then
+		print(PREFIX .. "account-wide mode ON. Settings and macros are now shared across all your characters; re-drag the Kick macro to your bars if it changed.")
+	else
+		print(PREFIX .. "account-wide mode OFF. Back to per-character settings and macros.")
+	end
+end
+
+--------------------------------------------------------------------------------
+-- Arc UI 2.0 makeover: branded options window
+--
+-- Hand-built to match the Arc Ping Feed standalone panel (navy body, cyan accent,
+-- underline tabs, striped rows, sliding switches, windowed dropdowns). Self-contained
+-- primitives copied from that template since Kick Assist has no AceConfig.
+--------------------------------------------------------------------------------
+
+local WHITE = "Interface\\Buttons\\WHITE8X8"
+local COL = {
+	bg      = { 0.043, 0.059, 0.102 },
+	panel   = { 0.063, 0.094, 0.153 },
+	well    = { 0.039, 0.067, 0.125 },
+	line    = { 0.114, 0.165, 0.247 },
+	line2   = { 0.165, 0.231, 0.341 },
+	box     = { 0.055, 0.078, 0.130 },  -- section container fill (slightly raised from bg)
+	ink     = { 0.950, 0.970, 1.000 },
+	dim     = { 0.700, 0.780, 0.880 },
+	faint   = { 0.550, 0.650, 0.780 },
+	arc     = { 0.247, 0.788, 0.949 },
+	arcDeep = { 0.078, 0.353, 0.451 },
+}
+
+local function Skin(f, bg, borderCol)
+	f:SetBackdrop({ bgFile = WHITE, edgeFile = WHITE, edgeSize = 1 })
+	f:SetBackdropColor(bg[1], bg[2], bg[3], bg[4] or 1)
+	local b = borderCol or COL.line
+	f:SetBackdropBorderColor(b[1], b[2], b[3], 1)
+end
+
+local kaWin            -- the options window (built lazily)
+local kaActiveTab      -- current tab name
+local kaOpenDropdown   -- the one open dropdown pullout, if any
+
+local function CloseDropdown()
+	if kaOpenDropdown then kaOpenDropdown:Hide(); kaOpenDropdown = nil end
+end
+
+-- Sliding on/off switch with fully ROUNDED ends (canonical ProcTracker/ArcSkin port):
+-- capsule track (two masked half-circles + middle) + a circular knob that slides.
+local function MakeSwitch(parent)
+	local s = CreateFrame("Button", nil, parent)
+	s:SetSize(28, 14)
+	local function circle(tex)
+		local m = s:CreateMaskTexture()
+		m:SetTexture("Interface\\CHARACTERFRAME\\TempPortraitAlphaMask", "CLAMPTOBLACKADDITIVE", "CLAMPTOBLACKADDITIVE")
+		m:SetAllPoints(tex); tex:AddMaskTexture(m)
+	end
+	local function pillTex(layer, h, inset)
+		local capL = s:CreateTexture(nil, layer)
+		capL:SetTexture(WHITE); capL:SetSize(h, h); capL:SetPoint("LEFT", inset, 0); circle(capL)
+		local capR = s:CreateTexture(nil, layer)
+		capR:SetTexture(WHITE); capR:SetSize(h, h); capR:SetPoint("RIGHT", -inset, 0); circle(capR)
+		local mid = s:CreateTexture(nil, layer)
+		mid:SetTexture(WHITE)
+		mid:SetPoint("TOPLEFT", capL, "TOP", 0, 0); mid:SetPoint("BOTTOMRIGHT", capR, "BOTTOM", 0, 0)
+		local texs = { capL, capR, mid }
+		return { SetColor = function(_, r, g, b, a) for i = 1, 3 do texs[i]:SetVertexColor(r, g, b, a or 1) end end }
+	end
+	s.border = pillTex("BACKGROUND", 14, 0)
+	s.fill   = pillTex("BORDER", 12, 1)
+	s.knob = s:CreateTexture(nil, "OVERLAY"); s.knob:SetTexture(WHITE); s.knob:SetSize(10, 10); circle(s.knob)
+	function s:SetOn(on)
+		self.knob:ClearAllPoints()
+		if on then
+			self.border:SetColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1)
+			self.fill:SetColor(COL.arc[1] * 0.22, COL.arc[2] * 0.22, COL.arc[3] * 0.22, 1)
+			self.knob:SetPoint("RIGHT", -2, 0)
+			self.knob:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+		else
+			self.border:SetColor(COL.line[1], COL.line[2], COL.line[3], 1)
+			self.fill:SetColor(COL.well[1], COL.well[2], COL.well[3], 1)
+			self.knob:SetPoint("LEFT", 2, 0)
+			self.knob:SetVertexColor(COL.faint[1], COL.faint[2], COL.faint[3], 1)
+		end
+	end
+	s._glow = s:CreateTexture(nil, "ARTWORK")
+	s._glow:SetTexture("Interface\\Buttons\\ButtonHilight-Square"); s._glow:SetBlendMode("ADD")
+	s._glow:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 0.5)
+	s._glow:SetPoint("TOPLEFT", -4, 4); s._glow:SetPoint("BOTTOMRIGHT", 4, -4); s._glow:Hide()
+	function s:SetHover(on) self._glow:SetShown(on and true or false) end
+	return s
+end
+
+-- WoW-style square checkbox (alt to the pill switch). The BOX stays constant (fill + border
+-- never change) -- only the checkmark is added/removed, exactly like Blizzard. The mark is the
+-- clean modern flat atlas "checkmark-minimal" tinted to the Arc cyan, sized to sit INSIDE the
+-- box so the border stays visible.
+local function MakeCheckbox(parent)
+	local c = CreateFrame("Button", nil, parent, "BackdropTemplate")
+	c:SetSize(18, 18); Skin(c, COL.well, COL.line2)   -- stronger, clearer border
+	c.check = c:CreateTexture(nil, "OVERLAY")
+	c.check:SetAtlas("checkmark-minimal")
+	c.check:SetDesaturated(true)                        -- grey the green atlas so the tint reads as pure cyan
+	c.check:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+	c.check:SetSize(20, 20); c.check:SetPoint("CENTER", 0, 0)   -- slightly bigger than the 18px box, so it overhangs like WoW's
+	c.check:Hide()
+	c._glow = c:CreateTexture(nil, "ARTWORK")
+	c._glow:SetTexture("Interface\\Buttons\\ButtonHilight-Square"); c._glow:SetBlendMode("ADD")
+	c._glow:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 0.55)
+	c._glow:SetPoint("TOPLEFT", -3, 3); c._glow:SetPoint("BOTTOMRIGHT", 3, -3); c._glow:Hide()
+	function c:SetHover(on) self._glow:SetShown(on and true or false) end
+	function c:SetOn(on) self.check:SetShown(on and true or false) end
+	return c
+end
+
+-- Arc action button (EllesmereUI style): a slightly-raised SOLID slate fill + a defined STEEL
+-- border, white text. The subtle raised fill + clear border is what reads as a button, distinct
+-- from the darker sunken input fields. Cyan border + lighter fill on hover.
+local BTN_FILL   = { 0.110, 0.161, 0.243 }   -- darker navy-blue fill (#1C293E)
+local BTN_BORDER = { 0.298, 0.400, 0.549 }   -- steel border (#4C668C)
+local BTN_HOVER  = { 0.150, 0.205, 0.295 }   -- lighter on hover
+local function MakeSmallButton(parent, label, w)
+	local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
+	b:SetSize(w or 92, 22); Skin(b, BTN_FILL, BTN_BORDER)
+	local bevel = b:CreateTexture(nil, "ARTWORK"); bevel:SetTexture(WHITE)  -- subtle top highlight
+	bevel:SetVertexColor(1, 1, 1, 0.06); bevel:SetPoint("TOPLEFT", 1, -1); bevel:SetPoint("TOPRIGHT", -1, -1); bevel:SetHeight(1)
+	local fs = b:CreateFontString(nil, "OVERLAY"); fs:SetFont(STANDARD_TEXT_FONT, 11, "")
+	fs:SetPoint("CENTER"); fs:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]); fs:SetText(label)
+	b.fs = fs
+	b:SetScript("OnEnter", function()
+		b:SetBackdropColor(BTN_HOVER[1], BTN_HOVER[2], BTN_HOVER[3], 1)
+		b:SetBackdropBorderColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+	end)
+	b:SetScript("OnLeave", function()
+		b:SetBackdropColor(BTN_FILL[1], BTN_FILL[2], BTN_FILL[3], 1)
+		b:SetBackdropBorderColor(BTN_BORDER[1], BTN_BORDER[2], BTN_BORDER[3], 1)
+	end)
+	return b
+end
+
+-- Boxed close button (EUI treatment): the "x" in a bordered square, cyan on hover.
+local function MakeCloseBox(parent, onClick)
+	local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
+	b:SetSize(22, 22); Skin(b, COL.well, COL.line)
+	local cx = b:CreateFontString(nil, "OVERLAY"); cx:SetFont(STANDARD_TEXT_FONT, 13, ""); cx:SetPoint("CENTER"); cx:SetText("x")
+	cx:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+	b:SetScript("OnEnter", function() b:SetBackdropBorderColor(COL.arc[1],COL.arc[2],COL.arc[3],1); cx:SetTextColor(COL.arc[1],COL.arc[2],COL.arc[3]) end)
+	b:SetScript("OnLeave", function() b:SetBackdropBorderColor(COL.line[1],COL.line[2],COL.line[3],1); cx:SetTextColor(COL.dim[1],COL.dim[2],COL.dim[3]) end)
+	b:SetScript("OnClick", onClick)
+	return b
+end
+
+-- Discord: the main Arc UI community invite (same link as ArcUI). Addons can't open URLs,
+-- so the button shows a small copy popup with the URL selected for Ctrl+C.
+local KA_DISCORD = "https://discord.gg/yMZmnFjUTd"
+local BLURPLE = { 0.345, 0.396, 0.949 }   -- #5865F2
+local kaDiscordCopy
+
+local function ShowDiscordCopy(anchor)
+	if not kaDiscordCopy then
+		local d = CreateFrame("Frame", "KickAssistDiscordCopy", UIParent, "BackdropTemplate")
+		d:SetSize(300, 70); d:SetFrameStrata("FULLSCREEN_DIALOG"); d:SetToplevel(true)
+		Skin(d, COL.panel, COL.arc)
+		local t = d:CreateFontString(nil, "OVERLAY"); t:SetFont(STANDARD_TEXT_FONT, 12, ""); t:SetPoint("TOP", 0, -10)
+		t:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]); t:SetText("Press Ctrl+C to copy, then open it in your browser")
+		local box = CreateFrame("EditBox", nil, d, "BackdropTemplate"); box:SetSize(272, 22); box:SetPoint("TOP", 0, -32); Skin(box, COL.well)
+		box:SetFont(STANDARD_TEXT_FONT, 12, ""); box:SetTextInsets(6, 6, 0, 0); box:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3])
+		box:SetAutoFocus(false)
+		box:SetScript("OnEscapePressed", function() d:Hide() end)
+		box:SetScript("OnEnterPressed", function() d:Hide() end)
+		box:SetScript("OnEditFocusLost", function() d:Hide() end)
+		tinsert(UISpecialFrames, "KickAssistDiscordCopy")
+		d.box = box
+		kaDiscordCopy = d
+	end
+	kaDiscordCopy:ClearAllPoints()
+	kaDiscordCopy:SetPoint("CENTER", anchor or UIParent, "CENTER", 0, 0)
+	kaDiscordCopy:Show(); kaDiscordCopy:Raise()
+	kaDiscordCopy.box:SetText(KA_DISCORD); kaDiscordCopy.box:SetFocus(); kaDiscordCopy.box:HighlightText()
+end
+
+-- Small "Discord" button (blurple accent) that opens the copy popup.
+local function MakeDiscordButton(parent)
+	local b = CreateFrame("Button", nil, parent, "BackdropTemplate")
+	b:SetSize(84, 20); Skin(b, COL.well)
+	local fs = b:CreateFontString(nil, "OVERLAY"); fs:SetFont(STANDARD_TEXT_FONT, 11, "")
+	fs:SetPoint("CENTER"); fs:SetText("|cff7289DADiscord|r")
+	b:SetScript("OnEnter", function()
+		b:SetBackdropBorderColor(BLURPLE[1], BLURPLE[2], BLURPLE[3], 1)
+		GameTooltip:SetOwner(b, "ANCHOR_BOTTOM"); GameTooltip:AddLine("Join the Arc UI Discord", 1, 1, 1)
+		GameTooltip:AddLine("Questions, help, and updates", 0.7, 0.7, 0.7); GameTooltip:Show()
+	end)
+	b:SetScript("OnLeave", function() b:SetBackdropBorderColor(COL.line[1], COL.line[2], COL.line[3], 1); GameTooltip:Hide() end)
+	b:SetScript("OnClick", function() ShowDiscordCopy(parent) end)
+	return b
+end
+
+local ROW_H = 24
+local TOGGLE_H = 24   -- toggle row height (a bit of breathing room between rows)
+
+-- Add a row to the CURRENT section's box (or the page, pre-section). LayoutPage positions it.
+local function AddRow(pg, h, visibleFn)
+	h = h or ROW_H
+	local sec = pg._curSection
+	local parent = (sec and sec.box) or pg
+	local row = CreateFrame("Frame", nil, parent)
+	row:SetHeight(h); row._h = h; row._visibleFn = visibleFn
+	if sec then sec.rows[#sec.rows + 1] = row else pg._rows[#pg._rows + 1] = row end
+	return row
+end
+
+local function RowLabel(row, text)
+	local fs = row:CreateFontString(nil, "OVERLAY")
+	fs:SetFont(STANDARD_TEXT_FONT, 12, ""); fs:SetPoint("LEFT", 10, 0)
+	fs:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]); fs:SetText(text)
+	return fs
+end
+
+-- Start a titled, bordered section BOX (ProcTracker "Deck Position Text" look): a cyan
+-- mini-title above a bordered container. Rows added after this go inside the box.
+local function Section(pg, text)
+	local title = pg:CreateFontString(nil, "OVERLAY")
+	title:SetFont(STANDARD_TEXT_FONT, 11, "")
+	title:SetTextColor(COL.arc[1], COL.arc[2], COL.arc[3]); title:SetText(text)
+	local box = CreateFrame("Frame", nil, pg, "BackdropTemplate")
+	Skin(box, COL.box, COL.line)
+	local sec = { title = title, box = box, rows = {} }
+	pg._sections[#pg._sections + 1] = sec
+	pg._curSection = sec
+	return box
+end
+
+-- Small dim helper text inside the current section box.
+local function RowDesc(pg, text)
+	local row = AddRow(pg, 20)
+	local fs = row:CreateFontString(nil, "OVERLAY")
+	fs:SetFont(STANDARD_TEXT_FONT, 10, ""); fs:SetPoint("LEFT", 10, 1); fs:SetPoint("RIGHT", -10, 1)
+	fs:SetJustifyH("LEFT"); fs:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3]); fs:SetText(text)
+	return row
+end
+
+-- Lay out a page: each section = a cyan title + a bordered box sized to its VISIBLE rows.
+local function LayoutPage(pg)
+	local y = -4
+	for _, row in ipairs(pg._rows) do   -- pre-section rows (rare)
+		if row._sync then row._sync() end
+		local vis = (not row._visibleFn) or row._visibleFn()
+		if vis then
+			row:ClearAllPoints(); row:SetPoint("TOPLEFT", 2, y); row:SetPoint("TOPRIGHT", -2, y); row:Show()
+			y = y - row._h
+		else row:Hide() end
+	end
+	-- ONE toggle column for the whole page: every toggle across every section lines up.
+	local tcol = 0
+	for _, sec in ipairs(pg._sections) do
+		for _, row in ipairs(sec.rows) do
+			if row._tglLabel and ((not row._visibleFn) or row._visibleFn()) then
+				tcol = math.max(tcol, 10 + row._tglLabel:GetStringWidth())
+			end
+		end
+	end
+	tcol = tcol + 18
+	for _, sec in ipairs(pg._sections) do
+		sec.title:ClearAllPoints(); sec.title:SetPoint("TOPLEFT", 4, y - 2); sec.title:Show()
+		y = y - 13   -- title hugs its box (like Blizzard's header-over-rows)
+		sec.box:ClearAllPoints(); sec.box:SetPoint("TOPLEFT", 0, y); sec.box:SetPoint("TOPRIGHT", 0, y)
+		local by = -1
+		for _, row in ipairs(sec.rows) do
+			if row._sync then row._sync() end
+			local vis = (not row._visibleFn) or row._visibleFn()
+			if vis then
+				row:ClearAllPoints()
+				row:SetPoint("TOPLEFT", sec.box, "TOPLEFT", 6, by)
+				row:SetPoint("TOPRIGHT", sec.box, "TOPRIGHT", -6, by)
+				row:Show()
+				if row._tglSw then
+					row._tglSw:ClearAllPoints(); row._tglSw:SetPoint("LEFT", row, "LEFT", tcol, 0)
+					row._tglCb:ClearAllPoints(); row._tglCb:SetPoint("LEFT", row, "LEFT", tcol, 0)
+				end
+				by = by - row._h
+			else row:Hide() end
+		end
+		sec.box:SetHeight(math.max(10, -by + 2))
+		y = y - (-by + 2) - 8
+	end
+end
+
+local function RowToggle(pg, label, get, set, visibleFn, desc)
+	local row = AddRow(pg, TOGGLE_H, visibleFn)
+	local lbl = RowLabel(row, label)
+	-- Control is column-aligned by LayoutPage (all toggles in a section share a column).
+	local sw = MakeSwitch(row); sw:SetPoint("LEFT", lbl, "RIGHT", 14, 0)
+	local cb = MakeCheckbox(row); cb:SetPoint("LEFT", lbl, "RIGHT", 14, 0)
+	row._tglLabel = lbl; row._tglSw = sw; row._tglCb = cb
+	local function refresh()
+		local useCheck = (DB.toggleStyle == "checkbox")
+		sw:SetShown(not useCheck); cb:SetShown(useCheck)
+		sw:SetOn(get()); cb:SetOn(get())
+	end
+	local function flip()
+		set(not get())
+		PlaySound(get() and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON or SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
+		refresh(); LayoutPage(pg)
+	end
+	sw:SetScript("OnClick", flip); cb:SetScript("OnClick", flip)
+	local function onEnter()
+		sw:SetHover(true); cb:SetHover(true)
+		if desc then
+			GameTooltip:SetOwner(row, "ANCHOR_RIGHT")
+			GameTooltip:AddLine(label, 1, 1, 1)
+			GameTooltip:AddLine(desc, 0.75, 0.82, 0.92, true)
+			GameTooltip:Show()
+		end
+	end
+	local function onLeave() sw:SetHover(false); cb:SetHover(false); GameTooltip:Hide() end
+	row:EnableMouse(true); row:SetScript("OnMouseUp", flip)
+	row:SetScript("OnEnter", onEnter); row:SetScript("OnLeave", onLeave)
+	sw:HookScript("OnEnter", onEnter); sw:HookScript("OnLeave", onLeave)
+	cb:HookScript("OnEnter", onEnter); cb:HookScript("OnLeave", onLeave)
+	row._sync = refresh
+	refresh()
+	return row
+end
+
+-- desc may be a string, or a FUNCTION for a tooltip that reports live state (the
+-- custom kick row uses that to show which spell it actually resolved to).
+-- hint works the same way: dim placeholder text drawn INSIDE the box while it is
+-- empty, so a row can show what is currently in effect (your class default kick)
+-- without pre-filling the field -- pre-filling would turn "I left it alone" into
+-- a saved override the moment the box committed.
+local function RowInput(pg, label, get, set, visibleFn, desc, hint)
+	local row = AddRow(pg, ROW_H, visibleFn)
+	RowLabel(row, label)
+	local box = CreateFrame("EditBox", nil, row, "BackdropTemplate")
+	box:SetSize(180, 18); box:SetPoint("RIGHT", -12, 0); Skin(box, COL.well)
+	box:SetFont(STANDARD_TEXT_FONT, 11, ""); box:SetTextInsets(6, 6, 0, 0)
+	box:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]); box:SetAutoFocus(false)
+	box:SetText(get() or "")
+
+	local hintFS
+	if hint then
+		hintFS = box:CreateFontString(nil, "OVERLAY")
+		hintFS:SetFont(STANDARD_TEXT_FONT, 11, "")
+		hintFS:SetPoint("LEFT", 6, 0); hintFS:SetPoint("RIGHT", -6, 0)
+		hintFS:SetJustifyH("LEFT")
+		hintFS:SetTextColor(COL.faint[1], COL.faint[2], COL.faint[3])
+	end
+	local function SyncHint()
+		if not hintFS then return end
+		hintFS:SetText(((type(hint) == "function") and hint()) or hint or "")
+		hintFS:SetShown((box:GetText() or "") == "")
+	end
+	SyncHint()
+	box:SetScript("OnTextChanged", SyncHint)
+
+	-- The tooltip has to follow the mouse across the WHOLE row, the input field
+	-- included: the box is a child that eats mouse events, so hooking only the row
+	-- meant hovering the field itself showed nothing.
+	if desc then
+		local function ShowTip(owner)
+			local body = (type(desc) == "function") and desc() or desc
+			if not body or body == "" then return end
+			GameTooltip:SetOwner(owner, "ANCHOR_RIGHT")
+			GameTooltip:AddLine(label, 1, 1, 1)
+			GameTooltip:AddLine(body, 0.75, 0.82, 0.92, true)
+			GameTooltip:Show()
+		end
+		local function HideTip() GameTooltip:Hide() end
+		row:EnableMouse(true)
+		row:HookScript("OnEnter", function() ShowTip(row) end)
+		row:HookScript("OnLeave", HideTip)
+		box:HookScript("OnEnter", function() ShowTip(box) end)
+		box:HookScript("OnLeave", HideTip)
+	end
+
+	local function commit() set(box:GetText() or ""); box:SetText(get() or ""); SyncHint() end
+	box:SetScript("OnEnterPressed", function() box:ClearFocus() end)   -- commit runs in OnEditFocusLost
+	box:SetScript("OnEscapePressed", function() box:SetText(get() or ""); box:ClearFocus() end)
+	box:SetScript("OnEditFocusGained", function() box:SetBackdropBorderColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1) end)
+	box:SetScript("OnEditFocusLost", function() commit(); box:SetBackdropBorderColor(COL.line[1], COL.line[2], COL.line[3], 1) end)
+	row._sync = function()
+		if not box:HasFocus() then box:SetText(get() or "") end
+		SyncHint()
+	end
+	return row
+end
+
+-- Centered action button row.
+local function RowButton(pg, label, onClick, visibleFn)
+	local row = AddRow(pg, ROW_H, visibleFn)
+	local b = MakeSmallButton(row, label, 180); b:SetPoint("CENTER", 0, 0)
+	b:SetScript("OnClick", function() CloseDropdown(); onClick() end)
+	return row
+end
+
+-- Windowed-scroll dropdown row. itemsFn() -> array of { value=, text= }.
+local function RowDropdown(pg, label, get, set, itemsFn, visibleFn)
+	local row = AddRow(pg, ROW_H, visibleFn)
+	RowLabel(row, label)
+	local field = CreateFrame("Button", nil, row, "BackdropTemplate")
+	field:SetSize(180, 20); field:SetPoint("RIGHT", -12, 0); Skin(field, COL.well)
+	local vf = field:CreateFontString(nil, "OVERLAY"); vf:SetFont(STANDARD_TEXT_FONT, 11, "")
+	vf:SetPoint("LEFT", 8, 0); vf:SetPoint("RIGHT", -18, 0); vf:SetJustifyH("LEFT")
+	vf:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3])
+	local arrow = field:CreateFontString(nil, "OVERLAY"); arrow:SetFont(STANDARD_TEXT_FONT, 9, "")
+	arrow:SetPoint("RIGHT", -6, -1); arrow:SetTextColor(COL.arc[1], COL.arc[2], COL.arc[3]); arrow:SetText("v")
+	field:SetScript("OnEnter", function() field:SetBackdropBorderColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1) end)
+	field:SetScript("OnLeave", function() field:SetBackdropBorderColor(COL.line[1], COL.line[2], COL.line[3], 1) end)
+
+	local function curText()
+		local v = get()
+		for _, it in ipairs(itemsFn()) do if it.value == v then return it.text end end
+		return tostring(v)
+	end
+	local function syncText() vf:SetText(curText()) end
+	syncText()
+
+	field:SetScript("OnClick", function()
+		if kaOpenDropdown and kaOpenDropdown._owner == field then CloseDropdown(); return end
+		CloseDropdown()
+		local items = itemsFn()
+		local VISIBLE = math.min(#items, 12)
+		local list = CreateFrame("Frame", nil, kaWin, "BackdropTemplate")
+		list:SetFrameLevel(kaWin:GetFrameLevel() + 30)
+		list:SetWidth(180); list:SetHeight(VISIBLE * 20 + 2)
+		Skin(list, COL.panel, COL.arcDeep)
+		list:SetPoint("TOPRIGHT", field, "BOTTOMRIGHT", 0, -1)
+		list._owner = field
+		list:EnableMouse(true)
+		local offset = 0
+		local maxOff = math.max(0, #items - VISIBLE)
+		-- start scrolled to the current value
+		local curVal = get()
+		for i, it in ipairs(items) do if it.value == curVal then offset = math.min(maxOff, math.max(0, i - 1)) end end
+		local rows = {}
+		for i = 1, VISIBLE do
+			local ib = CreateFrame("Button", nil, list); ib:SetSize(176, 20)
+			ib:SetPoint("TOPLEFT", 1, -1 - (i - 1) * 20)
+			ib:SetHighlightTexture(WHITE); ib:GetHighlightTexture():SetVertexColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 0.5)
+			local t = ib:CreateFontString(nil, "OVERLAY"); t:SetFont(STANDARD_TEXT_FONT, 11, "")
+			t:SetPoint("LEFT", 8, 0); t:SetPoint("RIGHT", -6, 0); t:SetJustifyH("LEFT")
+			ib.t = t; rows[i] = ib
+		end
+		local function draw()
+			for i = 1, VISIBLE do
+				local it = items[i + offset]
+				local ib = rows[i]
+				if it then
+					ib.t:SetText(it.text)
+					if it.value == get() then ib.t:SetTextColor(COL.arc[1], COL.arc[2], COL.arc[3])
+					else ib.t:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]) end
+					ib:SetScript("OnClick", function() set(it.value); syncText(); CloseDropdown(); LayoutPage(pg) end)
+					ib:Show()
+				else ib:Hide() end
+			end
+		end
+		list:SetScript("OnMouseWheel", function(_, d)
+			offset = math.min(maxOff, math.max(0, offset - d * 3)); draw()
+		end)
+		list:EnableMouseWheel(true)
+		draw()
+		kaOpenDropdown = list
+	end)
+
+	row._sync = syncText
+	return row
+end
+
+-- Build one tab page (holds section boxes; LayoutPage flows them from the top).
+local function NewPage()
+	local pg = CreateFrame("Frame", nil, kaWin)
+	pg._rows = {}; pg._sections = {}; pg._curSection = nil
+	function pg:Refresh() LayoutPage(self) end
+	pg:Hide()
+	return pg
+end
+
+local MARKER_ORDER = { 1, 2, 3, 4, 5, 6, 7, 8, 0 }
+local function MarkerItems()
+	local t = {}
+	for _, i in ipairs(MARKER_ORDER) do t[#t + 1] = { value = i, text = MARKER_NAMES[i] } end
+	return t
+end
+local function SoundItems()
+	local t = {}
+	for _, s in ipairs(GetSoundList()) do t[#t + 1] = { value = s, text = s } end
+	return t
+end
+local CHANNEL_ITEMS = {
+	{ value = "Master", text = "Master" }, { value = "SFX", text = "SFX" },
+	{ value = "Music", text = "Music" }, { value = "Ambience", text = "Ambience" },
+	{ value = "Dialog", text = "Dialog" },
+}
+
+local function SelectKATab(name)
+	kaActiveTab = name
+	for tabName, data in pairs(kaWin._tabs) do
+		local sel = (tabName == name)
+		data.page:SetShown(sel)
+		if sel then
+			Skin(data.chip, COL.panel, COL.arc); data.fs:SetTextColor(COL.arc[1], COL.arc[2], COL.arc[3])
+			data.page:Refresh()
+		else
+			Skin(data.chip, COL.well, COL.line); data.fs:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+		end
+	end
+end
+
+local function BuildKAOptions()
+	if kaWin then return kaWin end
+
+	local p = CreateFrame("Frame", "KickAssistOptions", UIParent, "BackdropTemplate")
+	-- 480 floor, and the saved height is clamped to it: these pages do not scroll, so
+	-- a window shorter than the tallest tab (Macros, with the body editor) would
+	-- silently clip its Save button off the bottom.
+	local KA_MIN_W, KA_MIN_H = 400, 480
+	p:SetSize(math.max(KA_MIN_W, DB.optW or 460), math.max(KA_MIN_H, DB.optH or 540))
+	p:SetPoint("CENTER", 0, 40)
+	p:SetFrameStrata("DIALOG"); p:SetToplevel(true); p:SetClampedToScreen(true)
+	p:SetMovable(true); p:SetResizable(true); p:EnableMouse(true); p:RegisterForDrag("LeftButton")
+	p:SetScript("OnDragStart", p.StartMoving); p:SetScript("OnDragStop", p.StopMovingOrSizing)
+	p:SetScript("OnMouseDown", CloseDropdown); p:SetScript("OnHide", CloseDropdown)
+	if p.SetResizeBounds then p:SetResizeBounds(KA_MIN_W, KA_MIN_H, 900, 1000) end
+	Skin(p, COL.bg, COL.line2)
+	tinsert(UISpecialFrames, "KickAssistOptions")
+	kaWin = p
+
+	-- Title bar
+	local bar = CreateFrame("Frame", nil, p, "BackdropTemplate")
+	bar:SetPoint("TOPLEFT", 1, -1); bar:SetPoint("TOPRIGHT", -1, -1); bar:SetHeight(30)
+	Skin(bar, COL.panel)
+	local t1 = bar:CreateFontString(nil, "OVERLAY"); t1:SetFont(STANDARD_TEXT_FONT, 14, "")
+	t1:SetPoint("LEFT", 12, 0); t1:SetText("|cff3fc9f2Kick|r|cffd5e2f2 Assist|r")
+	local ver = bar:CreateFontString(nil, "OVERLAY"); ver:SetFont(STANDARD_TEXT_FONT, 10, "")
+	ver:SetPoint("LEFT", t1, "RIGHT", 8, -1); ver:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+	ver:SetText(C_AddOns.GetAddOnMetadata(ADDON, "Version") or "")
+	local close = MakeCloseBox(bar, function() p:Hide() end); close:SetPoint("RIGHT", -4, 0)
+
+	-- Tab strip (physical chips)
+	local TABS = { "General", "Macros", "Ready Check", "Alerts" }
+	p._tabs = {}
+	local chipX = 10
+	for _, name in ipairs(TABS) do
+		local tb = CreateFrame("Button", nil, p, "BackdropTemplate"); tb:SetHeight(24)
+		local fs = tb:CreateFontString(nil, "OVERLAY"); fs:SetFont(STANDARD_TEXT_FONT, 12, "")
+		fs:SetPoint("CENTER"); fs:SetText(name)
+		tb:SetWidth(math.max(70, fs:GetStringWidth() + 22))
+		tb:SetPoint("TOPLEFT", chipX, -34)
+		chipX = chipX + tb:GetWidth() + 3
+		Skin(tb, COL.well, COL.line); fs:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+		tb:SetScript("OnClick", function() CloseDropdown(); SelectKATab(name) end)
+		tb:SetScript("OnEnter", function()
+			if kaActiveTab ~= name then tb:SetBackdropBorderColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1); fs:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]) end
+		end)
+		tb:SetScript("OnLeave", function()
+			if kaActiveTab ~= name then tb:SetBackdropBorderColor(COL.line[1], COL.line[2], COL.line[3], 1); fs:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3]) end
+		end)
+		local page = NewPage()
+		page:SetPoint("TOPLEFT", 10, -61); page:SetPoint("BOTTOMRIGHT", p, "BOTTOMRIGHT", -10, 40)
+		p._tabs[name] = { chip = tb, fs = fs, page = page }
+	end
+	-- Cyan accent line just under the chip row (ProcTracker attached-tab look), continuous.
+	local tabLine = p:CreateTexture(nil, "ARTWORK"); tabLine:SetTexture(WHITE)
+	tabLine:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+	tabLine:SetPoint("TOPLEFT", 10, -59); tabLine:SetPoint("TOPRIGHT", -10, -59); tabLine:SetHeight(1)
+
+	-- ===== General =====
+	local g = p._tabs["General"].page
+	Section(g, "Setup")
+	RowButton(g, "Open Kick Assist window", function() ShowUI() end)
+	RowButton(g, "Edit kick macro", function() SelectKATab("Macros") end)
+	Section(g, "Marker")
+	RowDropdown(g, "Kick marker",
+		function() return DB.marker end,
+		function(v) DB.marker = v; UpdateSelection(); SyncMacros() end,
+		MarkerItems)
+	Section(g, "Account")
+	RowToggle(g, "Account-wide settings and macro",
+		function() return AccountWideMacros() end,
+		function(v) SetAccountWide(v) end,
+		nil, "Set up once and share your settings and kick macro across all characters.")
+	RowToggle(g, "Show minimap button",
+		function() return not DB.minimap.hide end,
+		function(v) DB.minimap.hide = not v; UpdateMinimapShown() end)
+	Section(g, "Look")
+	RowToggle(g, "Classic marker window",
+		function() return DB.classicLook end,
+		function(v)
+			DB.classicLook = v and true or false
+			local wasOpen = (frame and frame:IsShown()) or (arcPopup and arcPopup:IsShown())
+			if frame then frame:Hide() end
+			if arcPopup then arcPopup:Hide() end
+			if wasOpen then ShowUI() end
+		end,
+		nil, "Use the old Blizzard-styled marker window instead of the Arc look.")
+
+	-- ===== Macros =====
+	-- The old Edit Macro window was the last Blizzard-styled surface left, so the
+	-- whole thing lives here now in the Arc look. The kick spell sits at the top
+	-- because it is what {interrupt} in every macro body resolves to.
+	local m = p._tabs["Macros"].page
+	Section(m, "Kick Spell")
+	RowInput(m, "Custom kick spell",
+		function() return (CDB and CDB.customKick) or "" end,
+		function(v)
+			if not CDB then return end
+			CDB.customKick = tostring(v or ""):match("^%s*(.-)%s*$") or ""
+			SyncMacros()          -- the macro body embeds the spell NAME, so rewrite it
+		end,
+		nil,
+		function()
+			local name, id = GetMyInterruptName(), GetMyInterruptID()
+			local using
+			if name and id then using = name .. " (" .. id .. ")"
+			elseif name then using = name .. " (not a spell I could look up)"
+			else using = "nothing -- this spec has no default kick" end
+			return "This is the spell {interrupt} becomes in your macros.\n\n"
+				.. "Leave it blank to use your class and spec default. Type a spell name or a spell ID to override it, for a pet ability or a spec the defaults get wrong.\n\n"
+				.. "Always per-character, so it never follows you to an alt of another class.\n\n"
+				.. "Using now: " .. using
+		end,
+		function()   -- dim placeholder: what is in effect while the box is empty
+			local name = GetMyInterruptName()
+			return name and (name .. "  (your default)") or "no kick for this spec"
+		end)
+	RowButton(m, "Use my class default", function()
+		if CDB then CDB.customKick = "" end
+		SyncMacros()
+		m:Refresh()
+	end, function() return CustomKick() ~= nil end)
+
+	Section(m, "Macro")
+	local function SlotCfg() return SLOT_CFG[editorSlot] end
+	local function SlotName()
+		local cfg = SlotCfg()
+		local n = DB[cfg.nameKey]
+		return (n and n ~= "") and n or cfg.defName
+	end
+	local function SlotBody()
+		local cfg = SlotCfg()
+		return DB[cfg.tmplKey] or cfg.defBody
+	end
+	local bodyBox     -- the multi-line editor, built just below
+	-- A typed name stays PENDING until Save, exactly like the old editor. Writing it
+	-- to the DB on focus-loss would repoint the addon at a macro that does not exist
+	-- yet, so the next sync would create a SECOND macro and orphan the one already
+	-- sitting on your action bars.
+	local pendingName
+	local function ApplySlot(name, template)
+		local cfg = SlotCfg()
+		DB[cfg.nameKey] = name
+		DB[cfg.tmplKey] = template
+		if editorSlot == "kick" then
+			DB.macroEnabled = true
+			UpdateManagedMacro()
+		elseif editorSlot == "focus" then
+			UpdateSetFocusMacro(true)
+		else
+			UpdateAutoTabMacro(true)
+		end
+	end
+	local function SaveSlot()
+		if InCombatLockdown() then
+			print(PREFIX .. "macros can't be changed in combat; try again when you're out.")
+			return
+		end
+		ApplySlot(pendingName or SlotName(), (bodyBox and bodyBox:GetText()) or SlotBody())
+		pendingName = nil
+		m:Refresh()
+	end
+
+	RowDropdown(m, "Editing",
+		function() return editorSlot end,
+		function(v) editorSlot = v; pendingName = nil; m:Refresh() end,
+		function()
+			local out = {}
+			for _, key in ipairs(SLOT_ORDER) do
+				out[#out + 1] = { value = key, text = SLOT_CFG[key].label }
+			end
+			return out
+		end)
+	RowInput(m, "Macro name",
+		function() return pendingName or SlotName() end,
+		function(v)
+			local nm = tostring(v or ""):match("^%s*(.-)%s*$") or ""
+			pendingName = (nm ~= "" and nm ~= SlotName()) and nm or nil
+		end,
+		nil,
+		"The macro this addon creates and keeps updated. Type a new name and press Save to start managing that one instead; nothing moves until you save.")
+	RowDropdown(m, "Load a template",
+		function() return "" end,
+		function(v)
+			local list = TEMPLATES[editorSlot] or {}
+			local t = list[tonumber(v) or 0]
+			if not t then return end
+			if bodyBox then bodyBox:SetText(t.body); bodyBox:SetCursorPosition(0) end
+			ApplySlot(pendingName or SlotName(), t.body)
+			pendingName = nil
+			m:Refresh()
+		end,
+		function()
+			local out = {}
+			for i, t in ipairs(TEMPLATES[editorSlot] or {}) do
+				out[#out + 1] = { value = tostring(i), text = t.name }
+			end
+			if #out == 0 then out[1] = { value = "", text = "no templates for this one" } end
+			return out
+		end)
+	RowDropdown(m, "Copy from a macro",
+		function() return "" end,
+		function(v)
+			local idx = tonumber(v)
+			if not idx then return end
+			local _, _, body = GetMacroInfo(idx)
+			if bodyBox and body then bodyBox:SetText(body); bodyBox:SetCursorPosition(0) end
+		end,
+		function()
+			-- Read live: the player's macro list changes outside this panel. Copies the
+			-- BODY in as a starting point; it never repoints the addon at that macro.
+			local out = {}
+			local numAccount, numChar = GetNumMacros()
+			for i = 1, numAccount do
+				local n = GetMacroInfo(i)
+				if n and n ~= "" then out[#out + 1] = { value = tostring(i), text = n } end
+			end
+			for i = 1, numChar do
+				local realIdx = ACCT_MACRO_CAP + i
+				local n = GetMacroInfo(realIdx)
+				if n and n ~= "" then out[#out + 1] = { value = tostring(realIdx), text = n } end
+			end
+			if #out == 0 then out[1] = { value = "", text = "you have no macros yet" } end
+			return out
+		end)
+
+	-- Multi-line body editor. A tall row with an Arc-skinned scrolling EditBox --
+	-- the row engine has no multi-line primitive, so this one is hand-built.
+	do
+		local row = AddRow(m, 118)
+		local lbl = row:CreateFontString(nil, "OVERLAY")
+		lbl:SetFont(STANDARD_TEXT_FONT, 11, "")
+		lbl:SetPoint("TOPLEFT", 10, -1)
+		lbl:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+		lbl:SetText("Macro body  ({interrupt} and {marker} are filled in for you)")
+		local well = CreateFrame("Frame", nil, row, "BackdropTemplate")
+		well:SetPoint("TOPLEFT", 10, -16)
+		well:SetPoint("BOTTOMRIGHT", -12, 4)
+		Skin(well, COL.well)
+		local sf = CreateFrame("ScrollFrame", nil, well)
+		sf:SetPoint("TOPLEFT", 4, -4); sf:SetPoint("BOTTOMRIGHT", -4, 4)
+		local eb = CreateFrame("EditBox", nil, sf)
+		eb:SetMultiLine(true)
+		eb:SetMaxLetters(255)
+		eb:SetAutoFocus(false)
+		eb:SetFont(STANDARD_TEXT_FONT, 12, "")
+		eb:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3])
+		eb:SetWidth(1)      -- widened on layout; a 0/nil width renders nothing
+		eb:SetScript("OnEscapePressed", function(self) self:ClearFocus() end)
+		eb:SetScript("OnEditFocusGained", function() well:SetBackdropBorderColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1) end)
+		eb:SetScript("OnEditFocusLost", function() well:SetBackdropBorderColor(COL.line[1], COL.line[2], COL.line[3], 1) end)
+		sf:SetScrollChild(eb)
+		sf:SetScript("OnSizeChanged", function(_, w) if w and w > 1 then eb:SetWidth(w) end end)
+		bodyBox = eb
+		-- Re-read the body whenever the page refreshes (slot change, template load),
+		-- but never yank text out from under someone mid-edit.
+		row._sync = function()
+			if not eb:HasFocus() then
+				eb:SetText(SlotBody())
+				eb:SetCursorPosition(0)
+				sf:SetVerticalScroll(0)
+			end
+			local w = sf:GetWidth() or 0
+			if w > 1 then eb:SetWidth(w) end
+		end
+	end
+
+	RowButton(m, "Add or sync the marker line", function()
+		if bodyBox then
+			bodyBox:SetText(ManageMarkerInBody(bodyBox:GetText()))
+			bodyBox:SetCursorPosition(0)
+		end
+	end, function() return editorSlot == "kick" or editorSlot == "focus" end)
+	RowButton(m, "Save and update macro", SaveSlot)
+
+	-- ===== Ready Check =====
+	local r = p._tabs["Ready Check"].page
+	Section(r, "When")
+	RowToggle(r, "Open picker on ready check",
+		function() return DB.showOnReadyCheck end, function(v) DB.showOnReadyCheck = v end)
+	RowToggle(r, "Smart open (only on a marker clash)",
+		function() return DB.smartOpen end, function(v) DB.smartOpen = v end,
+		function() return DB.showOnReadyCheck end)
+	RowToggle(r, "Announce on ready check",
+		function() return DB.announceOnReadyCheck end, function(v) DB.announceOnReadyCheck = v end)
+	Section(r, "Instances")
+	for _, key in ipairs(CONTEXT_ORDER) do
+		RowToggle(r, CONTEXT_LABELS[key],
+			function() return ContextEnabled(key) end,
+			function(v) DB.contexts = DB.contexts or {}; DB.contexts[key] = v and true or false end)
+	end
+	Section(r, "Announce")
+	RowInput(r, "Message (%MARKER% = icon)",
+		function() return DB.message end, function(v) DB.message = (v ~= "" and v) or DEFAULTS.message end)
+	RowButton(r, "Announce to group now", function() Announce() end)
+
+	-- ===== Alerts =====
+	local a = p._tabs["Alerts"].page
+	Section(a, "Interrupt Alert")
+	RowToggle(a, "Alert when focus casts and kick is ready",
+		function() return DB.interruptAlert end,
+		function(v) DB.interruptAlert = v; SyncInterruptAlert() end,
+		nil, "Watches your focus; fires while your interrupt is off cooldown.")
+	RowToggle(a, "Speak it (TTS) instead of a sound",
+		function() return DB.interruptAlertTTS end, function(v) DB.interruptAlertTTS = v end,
+		function() return DB.interruptAlert end)
+	RowInput(a, "Spoken phrase",
+		function() return DB.interruptAlertText end,
+		function(v) DB.interruptAlertText = (v ~= "" and v) or "Kick" end,
+		function() return DB.interruptAlert and DB.interruptAlertTTS end)
+	RowDropdown(a, "Alert sound",
+		function() return DB.interruptAlertSound or "Default" end,
+		function(v) DB.interruptAlertSound = v; PlayInterruptSound() end,
+		SoundItems,
+		function() return DB.interruptAlert and not DB.interruptAlertTTS end)
+	RowDropdown(a, "Sound channel",
+		function() return DB.interruptAlertChannel or "Master" end,
+		function(v) DB.interruptAlertChannel = v end,
+		function() return CHANNEL_ITEMS end,
+		function() return DB.interruptAlert and not DB.interruptAlertTTS end)
+	RowButton(a, "Preview sound", function() PlayInterruptSound() end,
+		function() return DB.interruptAlert and not DB.interruptAlertTTS end)
+
+	-- Footer: Arc UI Discord link (always visible under the tab pages).
+	local footLine = p:CreateTexture(nil, "ARTWORK"); footLine:SetTexture(WHITE)
+	footLine:SetVertexColor(COL.line[1], COL.line[2], COL.line[3], 1)
+	footLine:SetPoint("BOTTOMLEFT", 10, 34); footLine:SetPoint("BOTTOMRIGHT", -10, 34); footLine:SetHeight(1)
+	local discord = MakeDiscordButton(p); discord:SetPoint("BOTTOMLEFT", 10, 9)
+	local dhint = p:CreateFontString(nil, "OVERLAY"); dhint:SetFont(STANDARD_TEXT_FONT, 10, "")
+	dhint:SetPoint("LEFT", discord, "RIGHT", 8, 0); dhint:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+	dhint:SetText("Questions or help? Join the Arc UI Discord")
+
+	-- Bottom-right resize grip (drag to resize; size is remembered).
+	local grip = CreateFrame("Button", nil, p); grip:SetSize(16, 16); grip:SetPoint("BOTTOMRIGHT", -3, 3)
+	grip:SetFrameLevel(p:GetFrameLevel() + 40)
+	local gtex = grip:CreateTexture(nil, "OVERLAY"); gtex:SetAllPoints()
+	gtex:SetTexture("Interface\\ChatFrame\\UI-ChatIM-SizeGrabber-Up"); gtex:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 0.7)
+	grip:SetScript("OnEnter", function() gtex:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 1) end)
+	grip:SetScript("OnLeave", function() gtex:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 0.7) end)
+	grip:SetScript("OnMouseDown", function() CloseDropdown(); p:StartSizing("BOTTOMRIGHT") end)
+	grip:SetScript("OnMouseUp", function()
+		p:StopMovingOrSizing()
+		DB.optW = math.floor(p:GetWidth() + 0.5); DB.optH = math.floor(p:GetHeight() + 0.5)
+		if kaActiveTab and p._tabs[kaActiveTab] then p._tabs[kaActiveTab].page:Refresh() end
+	end)
+
+	p:Hide()
+	return p
+end
+
+-- Re-read the active store into the open panel (assigns the forward-declared local).
+function RefreshKAOptions()
+	if kaWin and kaWin:IsShown() and kaActiveTab and kaWin._tabs[kaActiveTab] then
+		kaWin._tabs[kaActiveTab].page:Refresh()
+	end
+end
+
+function OpenKAOptions(tab)
+	BuildKAOptions()
+	SelectKATab(tab or kaActiveTab or "General")
+	kaWin:Show(); kaWin:Raise()
+end
+
+--------------------------------------------------------------------------------
+-- Branded (Arc look) marker-picker popup -- the Arc UI version of the main window.
+-- Same clean layout (marker grid, drag-to-bar macros, quick toggles) in the Arc theme.
+--------------------------------------------------------------------------------
+
+-- Cyan selection border for the marker buttons.
+local function ArcMakeSel(parent)
+	local b = CreateFrame("Frame", nil, parent, "BackdropTemplate")
+	b:SetPoint("TOPLEFT", -2, 2); b:SetPoint("BOTTOMRIGHT", 2, -2)
+	b:SetBackdrop({ edgeFile = WHITE, edgeSize = 2 })
+	b:SetBackdropBorderColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+	b:Hide()
+	return b
+end
+
+function RefreshArcPopup()
+	if not arcPopup then return end
+	for i = 1, 8 do arcPopup.markerBtns[i].sel:SetShown(DB.marker == i) end
+	arcPopup.noneBtn.sel:SetShown(DB.marker == 0)
+	arcPopup.showSw:SetOn(DB.showOnReadyCheck)
+	arcPopup.smartSw:SetOn(DB.smartOpen)
+	arcPopup.announceSw:SetOn(DB.announceOnReadyCheck)
+	arcPopup.alertSw:SetOn(DB.interruptAlert)
+	if not arcPopup.msg:HasFocus() then arcPopup.msg:SetText(DB.message or DEFAULTS.message) end
+	RefreshDragIconsFor(arcPopup)
+end
+
+function CreateArcPopup()
+	if arcPopup then return arcPopup end
+	local f = CreateFrame("Frame", "KickAssistArcFrame", UIParent, "BackdropTemplate")
+	f:SetSize(320, 606); f:SetFrameStrata("DIALOG"); f:SetToplevel(true); f:SetClampedToScreen(true)
+	f:SetMovable(true); f:EnableMouse(true); f:RegisterForDrag("LeftButton")
+	f:SetScript("OnDragStart", f.StartMoving)
+	f:SetScript("OnDragStop", function(self) self:StopMovingOrSizing(); local pt,_,rp,x,y = self:GetPoint(); DB.point = { pt, rp, x, y } end)
+	Skin(f, COL.bg, COL.line2)
+	tinsert(UISpecialFrames, "KickAssistArcFrame")
+	arcPopup = f
+
+	local bar = CreateFrame("Frame", nil, f, "BackdropTemplate")
+	bar:SetPoint("TOPLEFT", 1, -1); bar:SetPoint("TOPRIGHT", -1, -1); bar:SetHeight(30); Skin(bar, COL.panel)
+	local t1 = bar:CreateFontString(nil, "OVERLAY"); t1:SetFont(STANDARD_TEXT_FONT, 14, ""); t1:SetPoint("LEFT", 12, 0)
+	t1:SetText("|cff3fc9f2Kick|r|cffd5e2f2 Assist|r")
+	local close = MakeCloseBox(bar, function() f:Hide() end); close:SetPoint("RIGHT", -4, 0)
+
+	local instr = f:CreateFontString(nil, "OVERLAY"); instr:SetFont(STANDARD_TEXT_FONT, 11, ""); instr:SetPoint("TOP", 0, -40)
+	instr:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3]); instr:SetText("Pick your kick marker")
+
+	-- Marker grid (4x2) with cyan selection borders.
+	f.markerBtns = {}
+	for i = 1, 8 do
+		local btn = CreateFrame("Button", nil, f); btn:SetSize(40, 40)
+		local col = (i - 1) % 4; local row = math.floor((i - 1) / 4)
+		btn:SetPoint("TOPLEFT", 62 + col * 50, -60 - row * 50)
+		local icon = btn:CreateTexture(nil, "ARTWORK"); icon:SetAllPoints(); SetMarkerTexture(icon, i)
+		btn.sel = ArcMakeSel(btn)
+		btn:SetScript("OnClick", function() DB.marker = i; RefreshArcPopup(); SyncMacros(); Announce() end)
+		btn:SetScript("OnEnter", function(self) GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText(MARKER_NAMES[i]); GameTooltip:Show() end)
+		btn:SetScript("OnLeave", GameTooltip_Hide)
+		f.markerBtns[i] = btn
+	end
+	local none = MakeSmallButton(f, "No Marker", 100); none:SetPoint("TOP", 0, -164)
+	none.sel = ArcMakeSel(none)
+	none:SetScript("OnClick", function() DB.marker = 0; RefreshArcPopup(); SyncMacros() end)
+	f.noneBtn = none
+
+	-- Titled boxed section on the popup (matches the options window's boxed sections).
+	local function popSection(titleText, topY, height)
+		local t = f:CreateFontString(nil, "OVERLAY"); t:SetFont(STANDARD_TEXT_FONT, 11, "")
+		t:SetPoint("TOPLEFT", 20, topY); t:SetTextColor(COL.arc[1], COL.arc[2], COL.arc[3]); t:SetText(titleText)
+		local box = CreateFrame("Frame", nil, f, "BackdropTemplate")
+		box:SetPoint("TOPLEFT", 16, topY - 16); box:SetPoint("TOPRIGHT", -16, topY - 16); box:SetHeight(height)
+		Skin(box, COL.box, COL.line)
+		return box
+	end
+	-- Toggle row inside a section box: label left, switch OR checkbox right (per toggleStyle).
+	local function boxToggle(box, relY, label, get, set)
+		local lbl = box:CreateFontString(nil, "OVERLAY"); lbl:SetFont(STANDARD_TEXT_FONT, 12, "")
+		lbl:SetPoint("TOPLEFT", 10, relY); lbl:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]); lbl:SetText(label)
+		local sw = MakeSwitch(box); sw:SetPoint("LEFT", lbl, "RIGHT", 14, 0)
+		local cb = MakeCheckbox(box); cb:SetPoint("LEFT", lbl, "RIGHT", 14, 0)
+		local function refresh()
+			local useCheck = (DB.toggleStyle == "checkbox")
+			sw:SetShown(not useCheck); cb:SetShown(useCheck)
+			sw:SetOn(get()); cb:SetOn(get())
+		end
+		local function flip()
+			set(not get())
+			PlaySound(get() and SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_ON or SOUNDKIT.IG_MAINMENU_OPTION_CHECKBOX_OFF)
+			refresh()
+		end
+		sw:SetScript("OnClick", flip); cb:SetScript("OnClick", flip)
+		sw:HookScript("OnEnter", function() sw:SetHover(true) end); sw:HookScript("OnLeave", function() sw:SetHover(false) end)
+		cb:HookScript("OnEnter", function() cb:SetHover(true) end); cb:HookScript("OnLeave", function() cb:SetHover(false) end)
+		refresh()
+		return {
+			SetOn = function() refresh() end,   -- proxy; RefreshArcPopup calls :SetOn to re-read state
+			labelW = lbl:GetStringWidth(),
+			alignTo = function(colX)
+				sw:ClearAllPoints(); sw:SetPoint("LEFT", lbl, "LEFT", colX - 10, 0)
+				cb:ClearAllPoints(); cb:SetPoint("LEFT", lbl, "LEFT", colX - 10, 0)
+			end,
+		}
+	end
+
+	-- Ready Check section (toggles column-aligned past the longest label)
+	local rcBox = popSection("Ready Check", -190, 84)
+	f.showSw     = boxToggle(rcBox, -6,  "Show on ready check", function() return DB.showOnReadyCheck end, function(v) DB.showOnReadyCheck = v end)
+	f.smartSw    = boxToggle(rcBox, -30, "Smart open (marker clash)", function() return DB.smartOpen end, function(v) DB.smartOpen = v end)
+	f.announceSw = boxToggle(rcBox, -54, "Announce on ready check", function() return DB.announceOnReadyCheck end, function(v) DB.announceOnReadyCheck = v end)
+	local rcCol = math.max(f.showSw.labelW, f.smartSw.labelW, f.announceSw.labelW) + 26
+	f.showSw.alignTo(rcCol); f.smartSw.alignTo(rcCol); f.announceSw.alignTo(rcCol)
+
+	local msgLabel = f:CreateFontString(nil, "OVERLAY"); msgLabel:SetFont(STANDARD_TEXT_FONT, 10, ""); msgLabel:SetPoint("TOPLEFT", 22, -302)
+	msgLabel:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3]); msgLabel:SetText("MESSAGE (%MARKER% = ICON)")
+	local msg = CreateFrame("EditBox", nil, f, "BackdropTemplate"); msg:SetSize(276, 20); msg:SetPoint("TOPLEFT", 22, -318); Skin(msg, COL.well)
+	msg:SetFont(STANDARD_TEXT_FONT, 11, ""); msg:SetTextInsets(6, 6, 0, 0); msg:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3]); msg:SetAutoFocus(false)
+	msg:SetText(DB.message or DEFAULTS.message)
+	msg:SetScript("OnEnterPressed", function() DB.message = msg:GetText(); msg:ClearFocus() end)
+	msg:SetScript("OnEscapePressed", function() msg:SetText(DB.message or DEFAULTS.message); msg:ClearFocus() end)
+	msg:SetScript("OnEditFocusLost", function() DB.message = msg:GetText() end)
+	f.msg = msg
+
+	local announce = MakeSmallButton(f, "Announce to Group", 180); announce:SetPoint("TOP", 0, -348)
+	announce:SetScript("OnClick", function() DB.message = msg:GetText(); Announce() end)
+
+	local macroBtn = MakeSmallButton(f, "Edit Macro", 132); macroBtn:SetPoint("TOPLEFT", 22, -378)
+	-- the Arc window opens the Arc-styled Macros tab; the classic window keeps the
+	-- old Blizzard editor, which matches the look you picked
+	macroBtn:SetScript("OnClick", function() OpenKAOptions("Macros") end)
+	local optBtn = MakeSmallButton(f, "Options", 132); optBtn:SetPoint("TOPRIGHT", -22, -378)
+	optBtn:SetScript("OnClick", function() OpenKAOptions() end)
+
+	-- Drag-to-bar macros.
+	local dragHeader = f:CreateFontString(nil, "OVERLAY"); dragHeader:SetFont(STANDARD_TEXT_FONT, 10, ""); dragHeader:SetPoint("TOP", 0, -414)
+	dragHeader:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3]); dragHeader:SetText("NEW? DRAG A MACRO TO YOUR BAR")
+	f.dragIcons = {}
+	local function arcDragBox(xOff, labelText, key, pickup)
+		local box = CreateFrame("Button", nil, f, "BackdropTemplate"); box:SetSize(40, 40); box:SetPoint("TOP", xOff, -432)
+		box:RegisterForDrag("LeftButton"); box:RegisterForClicks("LeftButtonUp"); Skin(box, COL.well, COL.arcDeep)
+		local ic = box:CreateTexture(nil, "ARTWORK"); ic:SetPoint("TOPLEFT", 2, -2); ic:SetPoint("BOTTOMRIGHT", -2, 2)
+		box:SetHighlightTexture(WHITE); box:GetHighlightTexture():SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 0.15)
+		f.dragIcons[key] = ic
+		box:SetScript("OnDragStart", pickup); box:SetScript("OnClick", pickup)
+		box:SetScript("OnEnter", function(self)
+			box:SetBackdropBorderColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+			GameTooltip:SetOwner(self, "ANCHOR_RIGHT"); GameTooltip:SetText(labelText)
+			GameTooltip:AddLine("Drag onto an action bar, or click then a bar slot.", 0.6, 0.6, 0.6, true); GameTooltip:Show()
+		end)
+		box:SetScript("OnLeave", function() box:SetBackdropBorderColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1); GameTooltip_Hide() end)
+		local lbl = f:CreateFontString(nil, "OVERLAY"); lbl:SetFont(STANDARD_TEXT_FONT, 10, ""); lbl:SetPoint("TOP", box, "BOTTOM", 0, -4)
+		lbl:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3]); lbl:SetText(labelText)
+	end
+	arcDragBox(-84, "Focus + Kick", "kick", function() DB.macroEnabled = true; KAPickupSlot("macroName", DEFAULTS.macroName, UpdateManagedMacro) end)
+	arcDragBox(0, "Set Focus", "focus", function() KAPickupSlot("setFocusName", DEFAULTS.setFocusName, UpdateSetFocusMacro) end)
+	arcDragBox(84, "Tab Kick", "autotab", function() KAPickupSlot("autoTabName", DEFAULTS.autoTabName, UpdateAutoTabMacro) end)
+
+	-- Interrupt Alert section
+	local iaBox = popSection("Interrupt Alert", -494, 62)
+	f.alertSw = boxToggle(iaBox, -6, "Play a sound when your focus casts", function() return DB.interruptAlert end, function(v) DB.interruptAlert = v; SyncInterruptAlert() end)
+	f.alertSw.alignTo(f.alertSw.labelW + 26)
+	local iaHint = iaBox:CreateFontString(nil, "OVERLAY"); iaHint:SetFont(STANDARD_TEXT_FONT, 10, "")
+	iaHint:SetPoint("TOPLEFT", 10, -32); iaHint:SetPoint("TOPRIGHT", -10, -32); iaHint:SetJustifyH("LEFT")
+	iaHint:SetTextColor(COL.dim[1], COL.dim[2], COL.dim[3])
+	iaHint:SetText("Fires when your focus casts and your kick is ready. Pick the sound in Options.")
+
+	local pnt = DB.point or DEFAULTS.point
+	f:ClearAllPoints(); f:SetPoint(pnt[1], UIParent, pnt[2], pnt[3], pnt[4])
+	f:Hide()
+	return f
+end
+
 local function CreateSettingsPanel()
 	if settingsCategory then return end
 	local panel = CreateFrame("Frame", "KickAssistSettingsPanel")
@@ -1217,136 +2402,16 @@ local function CreateSettingsPanel()
 	desc:SetText("Pick your interrupt raid marker, announce it to the group, and keep your kick macro's marker in sync.")
 
 	local openBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-	openBtn:SetSize(220, 26)
+	openBtn:SetSize(240, 26)
 	openBtn:SetPoint("TOPLEFT", desc, "BOTTOMLEFT", 0, -16)
-	openBtn:SetText("Open Kick Assist Window")
-	openBtn:SetScript("OnClick", function() ShowUI() end)
+	openBtn:SetText("Open Kick Assist Settings")
+	openBtn:SetScript("OnClick", function() OpenKAOptions() end)
 
-	local macroBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-	macroBtn:SetSize(220, 26)
-	macroBtn:SetPoint("TOPLEFT", openBtn, "BOTTOMLEFT", 0, -8)
-	macroBtn:SetText("Edit Kick Macro")
-	macroBtn:SetScript("OnClick", function() KickAssist_ShowMacroEditor() end)
-
-	local mmCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-	mmCB:SetPoint("TOPLEFT", macroBtn, "BOTTOMLEFT", 0, -16)
-	mmCB:SetChecked(not DB.minimap.hide)
-	mmCB:SetScript("OnClick", function(self)
-		DB.minimap.hide = not self:GetChecked()
-		UpdateMinimapShown()
-	end)
-	local mmLabel = mmCB:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	mmLabel:SetPoint("LEFT", mmCB, "RIGHT", 2, 0)
-	mmLabel:SetText("Show minimap button")
-
-	-- Which instance types the ready-check popup/announce fires in.
-	local ctxHeader = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	ctxHeader:SetPoint("TOPLEFT", mmCB, "BOTTOMLEFT", 0, -18)
-	ctxHeader:SetText("Open / announce on ready check in:")
-
-	local anchor = ctxHeader
-	for _, key in ipairs(CONTEXT_ORDER) do
-		local cb = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-		cb:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", (anchor == ctxHeader) and 0 or 0, (anchor == ctxHeader) and -6 or -4)
-		cb:SetChecked(ContextEnabled(key))
-		cb:SetScript("OnClick", function(self)
-			DB.contexts = DB.contexts or {}
-			DB.contexts[key] = self:GetChecked() and true or false
-		end)
-		local lbl = cb:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-		lbl:SetPoint("LEFT", cb, "RIGHT", 2, 0)
-		lbl:SetText(CONTEXT_LABELS[key])
-		anchor = cb
-	end
-
-	-- Interrupt Alert: sound/TTS when your focus casts and your kick is ready.
-	local iaHeader = panel:CreateFontString(nil, "OVERLAY", "GameFontNormal")
-	iaHeader:SetPoint("TOPLEFT", anchor, "BOTTOMLEFT", 0, -16)
-	iaHeader:SetText("Interrupt Alert (watches your focus):")
-
-	local iaCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-	iaCB:SetPoint("TOPLEFT", iaHeader, "BOTTOMLEFT", 0, -6)
-	iaCB:SetChecked(DB.interruptAlert)
-	iaCB:SetScript("OnClick", function(self)
-		DB.interruptAlert = self:GetChecked() and true or false
-		SyncInterruptAlert()
-	end)
-	local iaLbl = iaCB:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	iaLbl:SetPoint("LEFT", iaCB, "RIGHT", 2, 0)
-	iaLbl:SetText("Alert when your focus starts casting and your kick is ready")
-
-	local ttsCB = CreateFrame("CheckButton", nil, panel, "UICheckButtonTemplate")
-	ttsCB:SetPoint("TOPLEFT", iaCB, "BOTTOMLEFT", 0, -4)
-	ttsCB:SetChecked(DB.interruptAlertTTS)
-	ttsCB:SetScript("OnClick", function(self)
-		DB.interruptAlertTTS = self:GetChecked() and true or false
-	end)
-	local ttsLbl = ttsCB:CreateFontString(nil, "OVERLAY", "GameFontHighlight")
-	ttsLbl:SetPoint("LEFT", ttsCB, "RIGHT", 2, 0)
-	ttsLbl:SetText("Speak it (TTS) instead of a sound")
-
-	-- Spoken phrase for TTS (sits to the right of the TTS toggle).
-	local ttsPhraseLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	ttsPhraseLabel:SetPoint("LEFT", ttsLbl, "RIGHT", 16, 0)
-	ttsPhraseLabel:SetText("Phrase:")
-
-	local ttsBox = CreateFrame("EditBox", nil, panel, "InputBoxTemplate")
-	ttsBox:SetSize(120, 20)
-	ttsBox:SetPoint("LEFT", ttsPhraseLabel, "RIGHT", 8, 0)
-	ttsBox:SetAutoFocus(false)
-	ttsBox:SetText(DB.interruptAlertText or "Kick")
-	ttsBox:SetScript("OnEscapePressed", ttsBox.ClearFocus)
-	local function CommitTTS(self)
-		local t = (self:GetText() or ""):gsub("^%s+", ""):gsub("%s+$", "")
-		if t == "" then t = "Kick" end
-		DB.interruptAlertText = t
-		self:SetText(t)
-		self:ClearFocus()
-	end
-	ttsBox:SetScript("OnEnterPressed", CommitTTS)
-	ttsBox:SetScript("OnEditFocusLost", CommitTTS)
-
-	-- Alert sound (non-TTS): same sound choices as Cooldown Reminders.
-	local sndLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	sndLabel:SetPoint("TOPLEFT", ttsCB, "BOTTOMLEFT", 4, -10)
-	sndLabel:SetText("Alert sound:")
-
-	local sndDrop = CreateFrame("DropdownButton", nil, panel, "WowStyle1DropdownTemplate")
-	sndDrop:SetSize(180, 22)
-	sndDrop:SetPoint("TOPLEFT", sndLabel, "BOTTOMLEFT", -2, -4)
-	sndDrop:SetupMenu(function(dropdown, root)
-		root:SetScrollMode(20 * 16)
-		for _, name in ipairs(GetSoundList()) do
-			root:CreateRadio(name,
-				function() return (DB.interruptAlertSound or "Default") == name end,
-				function() DB.interruptAlertSound = name; PlayInterruptSound() end,
-				name)
-		end
-	end)
-
-	local previewBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
-	previewBtn:SetSize(90, 22)
-	previewBtn:SetPoint("LEFT", sndDrop, "RIGHT", 8, 0)
-	previewBtn:SetText("Preview")
-	previewBtn:SetScript("OnClick", PlayInterruptSound)
-
-	-- Sound channel.
-	local chLabel = panel:CreateFontString(nil, "OVERLAY", "GameFontHighlightSmall")
-	chLabel:SetPoint("TOPLEFT", sndDrop, "BOTTOMLEFT", 2, -10)
-	chLabel:SetText("Sound channel:")
-
-	local CHANNELS = { "Master", "SFX", "Music", "Ambience", "Dialog" }
-	local chDrop = CreateFrame("DropdownButton", nil, panel, "WowStyle1DropdownTemplate")
-	chDrop:SetSize(140, 22)
-	chDrop:SetPoint("TOPLEFT", chLabel, "BOTTOMLEFT", -2, -4)
-	chDrop:SetupMenu(function(dropdown, root)
-		for _, ch in ipairs(CHANNELS) do
-			root:CreateRadio(ch,
-				function() return (DB.interruptAlertChannel or "Master") == ch end,
-				function() DB.interruptAlertChannel = ch end,
-				ch)
-		end
-	end)
+	local winBtn = CreateFrame("Button", nil, panel, "UIPanelButtonTemplate")
+	winBtn:SetSize(240, 26)
+	winBtn:SetPoint("TOPLEFT", openBtn, "BOTTOMLEFT", 0, -8)
+	winBtn:SetText("Open Kick Assist Window")
+	winBtn:SetScript("OnClick", function() ShowUI() end)
 
 	local category = Settings.RegisterCanvasLayoutCategory(panel, "Kick Assist")
 	Settings.RegisterAddOnCategory(category)
@@ -1388,12 +2453,11 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
 	if event == "ADDON_LOADED" then
 		if arg1 ~= ADDON then return end
 		KickAssistDB = KickAssistDB or {}
-		DB = KickAssistDB
-		for k, v in pairs(DEFAULTS) do
-			if DB[k] == nil then
-				DB[k] = (type(v) == "table") and CopyTable(v) or v
-			end
-		end
+		KickAssistAccountDB = KickAssistAccountDB or {}
+		CDB = KickAssistDB
+		ADB = KickAssistAccountDB
+		FillDefaults(CDB)      -- per-character store always gets defaults
+		ResolveActiveDB()      -- DB points at account or per-character store per the saved flag
 		CreateMinimapButton()
 		CreateSettingsPanel()
 		SyncInterruptAlert()
@@ -1431,6 +2495,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
 		end
 	elseif event == "PLAYER_ENTERING_WORLD" then
 		RememberMyName()  -- cache our name out in the world (it is secret inside M+)
+		SyncMacros()      -- account-wide macro follows the class you just logged into
 	end
 end)
 
@@ -1445,7 +2510,8 @@ SlashCmdList["KICKASSIST"] = function(msg)
 	if msg == "hide" then
 		if frame then frame:Hide() end
 	elseif msg == "macro" then
-		KickAssist_ShowMacroEditor()
+		-- follows your look: the Arc Macros tab, or the old editor on the classic look
+		if DB.classicLook then KickAssist_ShowMacroEditor() else OpenKAOptions("Macros") end
 	elseif msg == "options" or msg == "config" then
 		OpenSettings()
 	elseif msg == "minimap" then

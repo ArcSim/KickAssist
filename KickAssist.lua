@@ -1,5 +1,10 @@
 local ADDON = ...
 
+-- The global names of these three exist only while the loadDeprecationFallbacks CVar is on.
+local GetSpecialization     = C_SpecializationInfo.GetSpecialization
+local GetSpecializationInfo = C_SpecializationInfo.GetSpecializationInfo
+local SendChatMessage       = C_ChatInfo.SendChatMessage
+
 -- Forward-declared: the options-panel checkbox setter (~line 689) references this
 -- lexically ABOVE the definition further down, so without this declaration the name
 -- there binds to a nil global and throws "attempt to call a nil value" on click.
@@ -110,6 +115,7 @@ local DEFAULTS = {
 	announceOnReadyCheck = true,         -- post your kick to chat on a ready check (sends before a key; auto-skips once chat is locked)
 	-- Which instances the ready-check popup/announce fires in (default: Mythic dungeons only).
 	contexts             = { mplus = true, mythic = true, heroic = false, normal = false, raid = false },
+	specs                = {},           -- specID -> false: no popup, announce or interrupt alert in that spec
 	smartOpen            = false,        -- on a ready check, wait and open only if someone else calls your marker
 	classicLook          = false,        -- use the old Blizzard-styled marker window instead of the Arc look
 	customKick           = "",           -- blank = use the class/spec default; a spell NAME or ID overrides it
@@ -200,10 +206,10 @@ end
 -- at MAX_ACCOUNT_MACROS+1..). GetMacroIndexByName searches account-first and can't target a
 -- bucket, which misfires when the same name exists in both; this looks in exactly the bucket
 -- the current mode uses, so enabling/disabling account mode stays clean and reversible.
--- Macro-layout constants live in Blizzard_UIParent on live but are nil early and on the 12.1
--- PTR (they moved to the load-on-demand macro UI), so fall back to the fixed game values.
-local ACCT_MACRO_CAP = MAX_ACCOUNT_MACROS or 120
-local CHAR_MACRO_CAP = MAX_CHARACTER_MACROS or 30
+-- The macro slot counts live in Constants.MacroConsts; older clients have them as globals.
+local MacroConsts = Constants and Constants.MacroConsts
+local ACCT_MACRO_CAP = (MacroConsts and MacroConsts.MAX_ACCOUNT_MACROS)   or MAX_ACCOUNT_MACROS   or 120
+local CHAR_MACRO_CAP = (MacroConsts and MacroConsts.MAX_CHARACTER_MACROS) or MAX_CHARACTER_MACROS or 30
 
 local function FindMacroInBucket(name, perChar)
 	local numAccount, numChar = GetNumMacros()
@@ -325,6 +331,14 @@ end
 local function ShouldTriggerHere()
 	local key = CurrentContextKey()
 	return key ~= nil and ContextEnabled(key)
+end
+
+-- False when the player switched the current spec off. Unknown spec (early login) counts as on.
+local function SpecEnabled()
+	local specIndex = GetSpecialization()
+	local specID = specIndex and GetSpecializationInfo(specIndex)
+	if not specID then return true end
+	return not (DB.specs and DB.specs[specID] == false)
 end
 
 -- True when addons may post to chat right now. The Chat restriction
@@ -1065,8 +1079,8 @@ function KickAssist_ShowMacroEditor()
 			r:Show()
 		end
 		local numAccount, numChar = GetNumMacros()
-		for i = 1, numAccount do AddRow(i) end
-		for i = 1, numChar do AddRow(ACCT_MACRO_CAP + i) end
+		for i = 1, (numAccount or 0) do AddRow(i) end
+		for i = 1, (numChar or 0) do AddRow(ACCT_MACRO_CAP + i) end
 		pickChild:SetHeight(math.max(1, count * 18))
 		pickScroll:SetVerticalScroll(0)
 	end
@@ -1175,7 +1189,8 @@ local function CreateMinimapButton()
 
 	local icon = b:CreateTexture(nil, "ARTWORK")
 	icon:SetSize(18, 18)
-	icon:SetPoint("TOPLEFT", 7, -6)
+	-- the hole in the TrackingBorder art is centered 17,-15 from the button's corner
+	icon:SetPoint("CENTER", b, "TOPLEFT", 17, -15)
 	SetMarkerTexture(icon, 8) -- skull
 
 	local overlay = b:CreateTexture(nil, "OVERLAY")
@@ -1223,25 +1238,13 @@ end
 -- interruptible cue. Everything here is non-secret.
 --------------------------------------------------------------------------------
 
--- Hidden shadow Cooldown for a non-secret "is my interrupt ready" read: feed the
--- interrupt's cooldown duration object, then IsShown() == on cooldown.
-local interruptCD = CreateFrame("Cooldown", nil, UIParent, "CooldownFrameTemplate")
-interruptCD:SetSize(1, 1)
-interruptCD:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", -100, -100)
-interruptCD:SetAlpha(0)
-interruptCD:EnableMouse(false)
-interruptCD:SetHideCountdownNumbers(true)
-interruptCD:SetDrawEdge(false)
-interruptCD:SetDrawBling(false)
-interruptCD:Show()
-
+-- isActive and isOnGCD are never secret; the cooldown's times are, and so is IsShown()
+-- on a Cooldown fed with them. A spell held only by the global cooldown counts as ready.
 local function InterruptReady()
 	local id = GetMyInterruptID()
-	if not id or not (C_Spell and C_Spell.GetSpellCooldownDuration) then return false end
-	local dur = C_Spell.GetSpellCooldownDuration(id, true)
-	if not dur then return false end
-	interruptCD:SetCooldownFromDurationObject(dur, true)
-	return not interruptCD:IsShown()
+	local cd = id and C_Spell.GetSpellCooldown(id)
+	if not cd then return false end
+	return not cd.isActive or cd.isOnGCD == true
 end
 
 local function TTSVoice()
@@ -1312,10 +1315,10 @@ alertFrame:SetScript("OnEvent", function()
 	if DB and DB.interruptAlert and InterruptReady() then FireInterruptAlert() end
 end)
 
--- Register the focus cast events only while the alert is enabled (zero idle cost).
+-- Register the focus cast events only while the alert is on for the current spec.
 -- (Assigns to the forward-declared local near the top of the file.)
 function SyncInterruptAlert()
-	if DB and DB.interruptAlert then
+	if DB and DB.interruptAlert and SpecEnabled() then
 		alertFrame:RegisterUnitEvent("UNIT_SPELLCAST_START", "focus")
 		alertFrame:RegisterUnitEvent("UNIT_SPELLCAST_CHANNEL_START", "focus")
 	else
@@ -1742,14 +1745,21 @@ end
 -- Windowed-scroll dropdown row. itemsFn() -> array of { value=, text= }.
 local function RowDropdown(pg, label, get, set, itemsFn, visibleFn)
 	local row = AddRow(pg, ROW_H, visibleFn)
-	RowLabel(row, label)
+	local lbl = RowLabel(row, label)
 	local field = CreateFrame("Button", nil, row, "BackdropTemplate")
 	field:SetSize(180, 20); field:SetPoint("RIGHT", -12, 0); Skin(field, COL.well)
 	local vf = field:CreateFontString(nil, "OVERLAY"); vf:SetFont(STANDARD_TEXT_FONT, 11, "")
 	vf:SetPoint("LEFT", 8, 0); vf:SetPoint("RIGHT", -18, 0); vf:SetJustifyH("LEFT")
 	vf:SetTextColor(COL.ink[1], COL.ink[2], COL.ink[3])
-	local arrow = field:CreateFontString(nil, "OVERLAY"); arrow:SetFont(STANDARD_TEXT_FONT, 9, "")
-	arrow:SetPoint("RIGHT", -6, -1); arrow:SetTextColor(COL.arc[1], COL.arc[2], COL.arc[3]); arrow:SetText("v")
+	-- a chevron drawn from two rotated bars
+	local arrow = CreateFrame("Frame", nil, field)
+	arrow:SetSize(12, 12); arrow:SetPoint("RIGHT", -5, 0)
+	local a1 = arrow:CreateTexture(nil, "OVERLAY")
+	a1:SetTexture(WHITE); a1:SetSize(7, 1.5); a1:SetPoint("CENTER", -2, 0.5)
+	a1:SetRotation(math.rad(-50)); a1:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
+	local a2 = arrow:CreateTexture(nil, "OVERLAY")
+	a2:SetTexture(WHITE); a2:SetSize(7, 1.5); a2:SetPoint("CENTER", 2, 0.5)
+	a2:SetRotation(math.rad(50)); a2:SetVertexColor(COL.arc[1], COL.arc[2], COL.arc[3], 1)
 	field:SetScript("OnEnter", function() field:SetBackdropBorderColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 1) end)
 	field:SetScript("OnLeave", function() field:SetBackdropBorderColor(COL.line[1], COL.line[2], COL.line[3], 1) end)
 
@@ -1761,14 +1771,47 @@ local function RowDropdown(pg, label, get, set, itemsFn, visibleFn)
 	local function syncText() vf:SetText(curText()) end
 	syncText()
 
+	-- Auto width: the field is as long as the LONGEST option name plus insets
+	-- (8 text + 18 chevron), floored at 80 and capped so it can never run
+	-- under the row label. The pullout below copies the field width exactly.
+	local function SizeToItems(items)
+		local fs = kaWin._ddMeasure
+		if not fs then
+			fs = kaWin:CreateFontString(nil, "ARTWORK")
+			fs:SetFont(STANDARD_TEXT_FONT, 11, ""); fs:Hide()
+			kaWin._ddMeasure = fs
+		end
+		local widest = 0
+		for _, it in ipairs(items or itemsFn() or {}) do
+			fs:SetText(it.text or "")
+			local tw = (fs.GetUnboundedStringWidth and fs:GetUnboundedStringWidth())
+				or fs:GetStringWidth() or 0
+			if tw > widest then widest = tw end
+		end
+		local want = math.floor(widest + 26 + 0.5)
+		local cap = 300
+		local rw = row:GetWidth() or 0
+		if rw > 40 then
+			local lw = (lbl.GetUnboundedStringWidth and lbl:GetUnboundedStringWidth())
+				or lbl:GetStringWidth() or 0
+			cap = math.min(300, math.max(80, rw - lw - 34))
+		end
+		if want < 80 then want = 80 end
+		if want > cap then want = cap end
+		field:SetWidth(want)
+	end
+	SizeToItems()
+
 	field:SetScript("OnClick", function()
 		if kaOpenDropdown and kaOpenDropdown._owner == field then CloseDropdown(); return end
 		CloseDropdown()
 		local items = itemsFn()
+		SizeToItems(items)
 		local VISIBLE = math.min(#items, 12)
 		local list = CreateFrame("Frame", nil, kaWin, "BackdropTemplate")
 		list:SetFrameLevel(kaWin:GetFrameLevel() + 30)
-		list:SetWidth(180); list:SetHeight(VISIBLE * 20 + 2)
+		-- pullout width = FIELD width, always (never wider, never narrower)
+		list:SetWidth(field:GetWidth()); list:SetHeight(VISIBLE * 20 + 2)
 		Skin(list, COL.panel, COL.arcDeep)
 		list:SetPoint("TOPRIGHT", field, "BOTTOMRIGHT", 0, -1)
 		list._owner = field
@@ -1780,8 +1823,9 @@ local function RowDropdown(pg, label, get, set, itemsFn, visibleFn)
 		for i, it in ipairs(items) do if it.value == curVal then offset = math.min(maxOff, math.max(0, i - 1)) end end
 		local rows = {}
 		for i = 1, VISIBLE do
-			local ib = CreateFrame("Button", nil, list); ib:SetSize(176, 20)
+			local ib = CreateFrame("Button", nil, list); ib:SetHeight(20)
 			ib:SetPoint("TOPLEFT", 1, -1 - (i - 1) * 20)
+			ib:SetPoint("TOPRIGHT", -1, -1 - (i - 1) * 20)
 			ib:SetHighlightTexture(WHITE); ib:GetHighlightTexture():SetVertexColor(COL.arcDeep[1], COL.arcDeep[2], COL.arcDeep[3], 0.5)
 			local t = ib:CreateFontString(nil, "OVERLAY"); t:SetFont(STANDARD_TEXT_FONT, 11, "")
 			t:SetPoint("LEFT", 8, 0); t:SetPoint("RIGHT", -6, 0); t:SetJustifyH("LEFT")
@@ -1920,6 +1964,21 @@ local function BuildKAOptions()
 		function() return DB.marker end,
 		function(v) DB.marker = v; UpdateSelection(); SyncMacros() end,
 		MarkerItems)
+	local numSpecs = GetNumSpecializations() or 0
+	if numSpecs > 0 then Section(g, "Specializations") end
+	for i = 1, numSpecs do
+		local specID, specName, _, specIcon = GetSpecializationInfo(i)
+		if specID then
+			RowToggle(g, "|T" .. specIcon .. ":14:14:0:0:64:64:5:59:5:59|t  " .. specName,
+				function() return not (DB.specs and DB.specs[specID] == false) end,
+				function(v)
+					DB.specs = DB.specs or {}
+					if v then DB.specs[specID] = nil else DB.specs[specID] = false end
+					SyncInterruptAlert()
+				end,
+				nil, "Off: no ready-check popup, announce or interrupt alert in this spec. The window and macros still work.")
+		end
+	end
 	Section(g, "Account")
 	RowToggle(g, "Account-wide settings and macro",
 		function() return AccountWideMacros() end,
@@ -2065,11 +2124,11 @@ local function BuildKAOptions()
 			-- BODY in as a starting point; it never repoints the addon at that macro.
 			local out = {}
 			local numAccount, numChar = GetNumMacros()
-			for i = 1, numAccount do
+			for i = 1, (numAccount or 0) do
 				local n = GetMacroInfo(i)
 				if n and n ~= "" then out[#out + 1] = { value = tostring(i), text = n } end
 			end
-			for i = 1, numChar do
+			for i = 1, (numChar or 0) do
 				local realIdx = ACCT_MACRO_CAP + i
 				local n = GetMacroInfo(realIdx)
 				if n and n ~= "" then out[#out + 1] = { value = tostring(realIdx), text = n } end
@@ -2466,7 +2525,7 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
 		-- In an enabled instance type, announce your kick (Announce self-skips once the key
 		-- locks chat). Then either open the picker now, or with Smart Open, arm a brief
 		-- chat watch and only open if someone else calls your marker.
-		if DB and ShouldTriggerHere() then
+		if DB and SpecEnabled() and ShouldTriggerHere() then
 			if DB.showOnReadyCheck then
 				if DB.smartOpen then ArmSmartOpen() else ShowUI(true) end
 			end
@@ -2488,14 +2547,16 @@ ev:SetScript("OnEvent", function(_, event, arg1, arg2)
 		-- Catch up any macro edits deferred from combat.
 		SyncMacros()
 	elseif event == "PLAYER_SPECIALIZATION_CHANGED" then
-		-- New spec may have a different interrupt; re-sync both macros.
+		-- New spec may have a different interrupt and its own on/off setting.
 		if arg1 == "player" then
 			SyncMacros()
+			SyncInterruptAlert()
 			if macroFrame and macroFrame:IsShown() then macroFrame.note:SetText(MacroNoteText()) end
 		end
 	elseif event == "PLAYER_ENTERING_WORLD" then
 		RememberMyName()  -- cache our name out in the world (it is secret inside M+)
 		SyncMacros()      -- account-wide macro follows the class you just logged into
+		SyncInterruptAlert()  -- spec is known by now; at ADDON_LOADED it may not be
 	end
 end)
 

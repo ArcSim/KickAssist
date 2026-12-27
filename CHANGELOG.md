@@ -1,3 +1,21 @@
+## 1.0.5
+
+Works on patch 12.1.7 again
+
+### New Features
+
+- **Specializations** - turn popup, announce and alert off per spec
+
+### Improvements
+
+- **Dropdowns** - as wide as their longest choice
+
+### Bug Fixes
+
+- **Patch 12.1.7** - no longer skipped as out of date
+- **Interrupt Alert** - fires in combat again
+- **Minimap Button** - icon centered in its ring
+
 ## 1.0.4
 
 ### New Features

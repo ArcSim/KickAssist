@@ -1,9 +1,9 @@
-## Interface: 120005, 120007, 120100
+## Interface: 120005, 120007, 120100, 120105, 120107, 120200
 ## Title: Kick Assist
 ## IconTexture: Interface\AddOns\KickAssist\Icon.tga
 ## Notes: Pick, track, and announce your interrupt (kick) raid marker for Mythic+ and ready checks.
 ## Author: ArcSim
-## Version: 1.0.4
+## Version: 1.0.5
 ## SavedVariables: KickAssistAccountDB
 ## SavedVariablesPerCharacter: KickAssistDB
 ## X-Curse-Project-ID: 1582317
